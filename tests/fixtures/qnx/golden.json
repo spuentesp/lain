@@ -1,0 +1,488 @@
+{
+  "diff_contracts": [
+    {
+      "affected": [
+        {
+          "class": "Verified",
+          "consumer": "topic-read:src/main.c:16",
+          "reasons": "static_binding",
+          "service": "telemetry-client"
+        }
+      ],
+      "class": "Verified",
+      "compat": "Breaking",
+      "direction": "payload",
+      "endpoint": {
+        "key": "topic:qnx//dev/name/local/brake",
+        "service": "sensor-resmgr"
+      },
+      "field": "flags",
+      "from": "",
+      "impact": {
+        "class": "Verified",
+        "reasons": [
+          "static_binding"
+        ],
+        "scope": {
+          "caveats": {
+            "excluded_repositories": [],
+            "failed_repositories": [],
+            "unconfigured_scope": "Only explicitly configured repositories were reviewed; unconfigured organization repositories are not visible to analysis."
+          },
+          "configured_only": true,
+          "excluded": [],
+          "failed": [],
+          "reviewed": [
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "brake-client"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "msg-contracts"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "negative-cases"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "sensor-resmgr"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "telemetry-client"
+            }
+          ],
+          "unreviewed": []
+        }
+      },
+      "kind": "FieldTypeChanged",
+      "paths": [
+        {
+          "hops": [
+            {
+              "edge": "Binds",
+              "name": "topic-read:src/main.c:12",
+              "node": "telemetry-client:Function:src/main.c:topic-read%3Asrc/main.c%3A12:12",
+              "node_type": "Function",
+              "provenance": {
+                "confidence": 1.0,
+                "kind": "static"
+              }
+            }
+          ],
+          "min_confidence": 1.0,
+          "start": "sensor-resmgr:Topic:src/main.c:qnx//dev/name/local/brake:0"
+        },
+        {
+          "hops": [
+            {
+              "edge": "Binds",
+              "name": "topic-read:src/main.c:16",
+              "node": "telemetry-client:Function:src/main.c:topic-read%3Asrc/main.c%3A16:16",
+              "node_type": "Function",
+              "provenance": {
+                "confidence": 1.0,
+                "kind": "static"
+              }
+            }
+          ],
+          "min_confidence": 1.0,
+          "start": "sensor-resmgr:Topic:src/main.c:qnx//dev/name/local/brake:0"
+        }
+      ],
+      "qnx": {
+        "change": "DefinitionMismatch",
+        "conditional": false,
+        "fields_new": [
+          "hdr.type",
+          "hdr.subtype",
+          "flags",
+          "value"
+        ],
+        "fields_old": [
+          "hdr.type",
+          "hdr.subtype",
+          "value"
+        ],
+        "header": "msg-contracts/include/sensor_msg.h",
+        "sites": [
+          {
+            "association": "local_copy",
+            "line": 16,
+            "path": "src/main.c",
+            "repo": "telemetry-client",
+            "site_kind": "send"
+          }
+        ],
+        "struct": "sensor_msg_t"
+      },
+      "side": "provider",
+      "to": "uint32_t",
+      "truncated": false
+    },
+    {
+      "affected": [
+        {
+          "class": "NeedsInvestigation",
+          "consumer": "topic-read:src/main.c:18",
+          "reasons": "needs_review",
+          "service": "brake-client"
+        }
+      ],
+      "class": "NeedsInvestigation",
+      "compat": "NeedsReview",
+      "direction": "payload",
+      "endpoint": {
+        "key": "topic:qnx//dev/sensor",
+        "service": "sensor-resmgr"
+      },
+      "field": "flags",
+      "from": "",
+      "impact": {
+        "class": "NeedsInvestigation",
+        "reasons": [
+          "needs_review"
+        ],
+        "scope": {
+          "caveats": {
+            "excluded_repositories": [],
+            "failed_repositories": [],
+            "unconfigured_scope": "Only explicitly configured repositories were reviewed; unconfigured organization repositories are not visible to analysis."
+          },
+          "configured_only": true,
+          "excluded": [],
+          "failed": [],
+          "reviewed": [
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "brake-client"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "msg-contracts"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "negative-cases"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "sensor-resmgr"
+            },
+            {
+              "commit": "<id>",
+              "dirty": false,
+              "repo": "telemetry-client"
+            }
+          ],
+          "unreviewed": []
+        }
+      },
+      "kind": "FieldTypeChanged",
+      "paths": [
+        {
+          "hops": [
+            {
+              "edge": "Binds",
+              "name": "topic-read:src/main.c:12",
+              "node": "brake-client:Function:src/main.c:topic-read%3Asrc/main.c%3A12:12",
+              "node_type": "Function",
+              "provenance": {
+                "confidence": 1.0,
+                "kind": "static"
+              }
+            }
+          ],
+          "min_confidence": 1.0,
+          "start": "sensor-resmgr:Topic:src/main.c:qnx//dev/sensor:0"
+        },
+        {
+          "hops": [
+            {
+              "edge": "Binds",
+              "name": "topic-read:src/main.c:18",
+              "node": "brake-client:Function:src/main.c:topic-read%3Asrc/main.c%3A18:18",
+              "node_type": "Function",
+              "provenance": {
+                "confidence": 1.0,
+                "kind": "static"
+              }
+            }
+          ],
+          "min_confidence": 1.0,
+          "start": "sensor-resmgr:Topic:src/main.c:qnx//dev/sensor:0"
+        }
+      ],
+      "qnx": {
+        "change": "LayoutChanged",
+        "conditional": false,
+        "fields_new": [
+          "hdr.type",
+          "hdr.subtype",
+          "flags",
+          "value"
+        ],
+        "fields_old": [
+          "hdr.type",
+          "hdr.subtype",
+          "value"
+        ],
+        "header": "msg-contracts/include/sensor_msg.h",
+        "sites": [
+          {
+            "association": "shared",
+            "line": 18,
+            "path": "src/main.c",
+            "repo": "brake-client",
+            "site_kind": "send"
+          }
+        ],
+        "struct": "sensor_msg_t"
+      },
+      "side": "provider",
+      "to": "uint32_t",
+      "truncated": false
+    }
+  ],
+  "get_qnx_ipc_map": {
+    "hubs": [
+      {
+        "clients": [
+          {
+            "association": null,
+            "binding": "exact",
+            "commit": "<id>",
+            "confidence": 1.0,
+            "id": "telemetry-client:Function:src/main.c:topic-read%3Asrc/main.c%3A12:12",
+            "line": 12,
+            "opens": "/dev/name/local/brake",
+            "path": "src/main.c",
+            "repo": "telemetry-client",
+            "service": "telemetry-client",
+            "site_kind": "connect",
+            "struct": null,
+            "text": "telemetry-client@<id>:src/main.c:12"
+          },
+          {
+            "association": "local_copy",
+            "binding": "exact",
+            "commit": "<id>",
+            "confidence": 1.0,
+            "id": "telemetry-client:Function:src/main.c:topic-read%3Asrc/main.c%3A16:16",
+            "line": 16,
+            "opens": "/dev/name/local/brake",
+            "path": "src/main.c",
+            "repo": "telemetry-client",
+            "service": "telemetry-client",
+            "site_kind": "send",
+            "struct": "sensor_msg_t",
+            "text": "telemetry-client@<id>:src/main.c:16"
+          }
+        ],
+        "image": [],
+        "name": "/dev/name/local/brake",
+        "payload": [
+          {
+            "conditional": false,
+            "copies": [
+              "telemetry-client/include/telemetry_msg.h"
+            ],
+            "defined_in": "msg-contracts/include/sensor_msg.h",
+            "fields": [
+              {
+                "path": "hdr.type",
+                "type": "uint16_t"
+              },
+              {
+                "path": "hdr.subtype",
+                "type": "uint16_t"
+              },
+              {
+                "path": "value",
+                "type": "uint32_t"
+              }
+            ],
+            "schema": "sensor_msg_t"
+          }
+        ],
+        "servers": [
+          {
+            "call": "name_attach",
+            "commit": "<id>",
+            "default_path": false,
+            "directory": false,
+            "id": "sensor-resmgr:Topic:src/main.c:qnx//dev/name/local/brake:0",
+            "line": 20,
+            "path": "src/main.c",
+            "repo": "sensor-resmgr",
+            "text": "sensor-resmgr@<id>:src/main.c:20"
+          }
+        ],
+        "service": "sensor-resmgr",
+        "waitfor": []
+      },
+      {
+        "clients": [
+          {
+            "association": null,
+            "binding": "exact",
+            "commit": "<id>",
+            "confidence": 1.0,
+            "id": "brake-client:Function:src/main.c:topic-read%3Asrc/main.c%3A12:12",
+            "line": 12,
+            "opens": "/dev/sensor",
+            "path": "src/main.c",
+            "repo": "brake-client",
+            "service": "brake-client",
+            "site_kind": "connect",
+            "struct": null,
+            "text": "brake-client@<id>:src/main.c:12"
+          },
+          {
+            "association": "shared",
+            "binding": "exact",
+            "commit": "<id>",
+            "confidence": 1.0,
+            "id": "brake-client:Function:src/main.c:topic-read%3Asrc/main.c%3A18:18",
+            "line": 18,
+            "opens": "/dev/sensor",
+            "path": "src/main.c",
+            "repo": "brake-client",
+            "service": "brake-client",
+            "site_kind": "send",
+            "struct": "sensor_msg_t",
+            "text": "brake-client@<id>:src/main.c:18"
+          }
+        ],
+        "image": [],
+        "name": "/dev/sensor",
+        "payload": [
+          {
+            "conditional": false,
+            "copies": [],
+            "defined_in": "msg-contracts/include/sensor_msg.h",
+            "fields": [
+              {
+                "path": "hdr.type",
+                "type": "uint16_t"
+              },
+              {
+                "path": "hdr.subtype",
+                "type": "uint16_t"
+              },
+              {
+                "path": "value",
+                "type": "uint32_t"
+              }
+            ],
+            "schema": "sensor_msg_t"
+          }
+        ],
+        "servers": [
+          {
+            "call": "resmgr_attach",
+            "commit": "<id>",
+            "default_path": false,
+            "directory": false,
+            "id": "sensor-resmgr:Topic:src/main.c:qnx//dev/sensor:0",
+            "line": 61,
+            "path": "src/main.c",
+            "repo": "sensor-resmgr",
+            "text": "sensor-resmgr@<id>:src/main.c:61"
+          }
+        ],
+        "service": "sensor-resmgr",
+        "waitfor": []
+      }
+    ],
+    "scope": {
+      "configured_only": true,
+      "reviewed": [
+        {
+          "commit": "<id>",
+          "dirty": false,
+          "repo": "brake-client"
+        },
+        {
+          "commit": "<id>",
+          "dirty": false,
+          "repo": "msg-contracts"
+        },
+        {
+          "commit": "<id>",
+          "dirty": false,
+          "repo": "negative-cases"
+        },
+        {
+          "commit": "<id>",
+          "dirty": false,
+          "repo": "sensor-resmgr"
+        },
+        {
+          "commit": "<id>",
+          "dirty": false,
+          "repo": "telemetry-client"
+        }
+      ],
+      "unreviewed": []
+    },
+    "unresolved": [
+      {
+        "commit": "<id>",
+        "id": "negative-cases:Function:src/main.c:topic-read%3Asrc/main.c%3A12:12",
+        "line": 12,
+        "path": "src/main.c",
+        "reason": "DynamicTopic",
+        "repo": "negative-cases",
+        "text": "negative-cases@<id>:src/main.c:12"
+      },
+      {
+        "commit": "<id>",
+        "id": "negative-cases:Function:src/main.c:topic-read%3Asrc/main.c%3A18:18",
+        "line": 18,
+        "path": "src/main.c",
+        "reason": "NoMatch",
+        "repo": "negative-cases",
+        "text": "negative-cases@<id>:src/main.c:18"
+      },
+      {
+        "commit": "<id>",
+        "id": "negative-cases:Function:src/main.c:topic-read%3Asrc/main.c%3A19:19",
+        "line": 19,
+        "path": "src/main.c",
+        "reason": "RelativePath",
+        "repo": "negative-cases",
+        "text": "negative-cases@<id>:src/main.c:19"
+      },
+      {
+        "commit": "<id>",
+        "id": "negative-cases:Function:src/main.c:topic-read%3Asrc/main.c%3A20:20",
+        "line": 20,
+        "path": "src/main.c",
+        "reason": "RemoteNode",
+        "repo": "negative-cases",
+        "text": "negative-cases@<id>:src/main.c:20"
+      },
+      {
+        "commit": "<id>",
+        "id": "telemetry-client:Function:src/main.c:topic-read%3Asrc/main.c%3A23:23",
+        "line": 23,
+        "path": "src/main.c",
+        "reason": "DynamicTopic",
+        "repo": "telemetry-client",
+        "text": "telemetry-client@<id>:src/main.c:23"
+      }
+    ]
+  }
+}

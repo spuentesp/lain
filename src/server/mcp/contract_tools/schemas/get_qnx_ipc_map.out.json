@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "get_qnx_ipc_map data",
+  "type": "object",
+  "required": ["hubs", "unresolved", "scope"],
+  "properties": {
+    "hubs": { "type": "array", "items": { "type": "object" } },
+    "unresolved": { "type": "array", "items": { "type": "object" } },
+    "scope": { "type": "object" }
+  },
+  "additionalProperties": true
+}

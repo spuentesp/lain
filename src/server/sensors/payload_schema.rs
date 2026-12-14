@@ -4,11 +4,14 @@
 //! - Avro schemas (`.avsc`, Avro JSON)
 //! - JSON Schemas (`.json`, `.schema.json`)
 //! - Protobuf messages (`.proto`)
+//! - C structs in headers (`.h`)
 //!
 //! Emits [`ParsedPayloadSchema`] records containing flattened [`ParsedField`]s
 //! with JSON paths and [`FieldMeta`] type descriptors.
 
-use crate::federation::contracts::model::{FieldMeta, JsonPath, PathSegment, TypeDesc};
+use crate::federation::contracts::model::{
+    FieldMeta, JsonPath, PathSegment, QnxStructFact, QnxStructField, TypeDesc,
+};
 use crate::server::sensors::util_tokenize::{
     find_matching_close, join_continued_lines, starts_with_keyword, strip_comments, CommentSyntax,
 };
@@ -20,6 +23,264 @@ pub struct ParsedPayloadSchema {
     pub name: String,
     pub topic: Option<String>,
     pub fields: Vec<ParsedField>,
+    /// The C layout, for a struct parsed from a header.
+    pub c_layout: Option<QnxStructFact>,
+}
+
+/// Parse the C struct definitions of a header into payload schemas, in
+/// declaration order. A field whose type is another struct of the same header
+/// is replaced by that struct's fields, as the compiler lays them out.
+pub fn parse_c_structs(content: &str) -> Vec<ParsedPayloadSchema> {
+    use crate::server::sensors::qnx_c::{parse, visit};
+
+    let Some(tree) = parse(content) else {
+        return Vec::new();
+    };
+    let source = content.as_bytes();
+    let mut structs: Vec<CStruct> = Vec::new();
+    visit(tree.root_node(), &mut |node| {
+        if node.kind() == "struct_specifier" {
+            structs.extend(CStruct::read(node, source));
+        }
+    });
+    structs
+        .iter()
+        .map(|item| {
+            let mut fields = Vec::new();
+            let conditional = item.flatten(&structs, "", 0, &mut fields);
+            ParsedPayloadSchema {
+                name: item.names[0].clone(),
+                topic: None,
+                fields: fields
+                    .iter()
+                    .map(|field| ParsedField {
+                        path: c_json_path(&field.path),
+                        meta: FieldMeta {
+                            ty: c_type_desc(&field.c_type),
+                            required: true,
+                            nullable: false,
+                            enum_values: None,
+                        },
+                        line: field.line,
+                    })
+                    .collect(),
+                c_layout: Some(QnxStructFact {
+                    conditional,
+                    fields: fields
+                        .into_iter()
+                        .map(|field| QnxStructField {
+                            path: field.path,
+                            c_type: field.c_type,
+                        })
+                        .collect(),
+                }),
+            }
+        })
+        .collect()
+}
+
+/// One struct as written. `names[0]` is the name a schema gets: the typedef
+/// name when there is one, else the tag.
+struct CStruct {
+    names: Vec<String>,
+    fields: Vec<CField>,
+    conditional: bool,
+}
+
+#[derive(Clone)]
+struct CField {
+    path: String,
+    /// The type as spelled, with pointers, array sizes and bit widths.
+    c_type: String,
+    line: u32,
+}
+
+impl CStruct {
+    fn read(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Self> {
+        use crate::server::sensors::qnx_c::{declared_name, text};
+
+        let body = node.child_by_field_name("body")?;
+        let mut names = Vec::new();
+        if let Some(typedef) = node.parent().filter(|p| p.kind() == "type_definition") {
+            let mut cursor = typedef.walk();
+            names.extend(
+                typedef
+                    .children_by_field_name("declarator", &mut cursor)
+                    // `typedef struct {..} *p;` names a pointer, not the struct.
+                    .filter(|d| d.kind() == "type_identifier")
+                    .filter_map(|d| declared_name(d, source)),
+            );
+        }
+        names.extend(
+            node.child_by_field_name("name")
+                .map(|name| text(name, source).to_owned()),
+        );
+        if names.is_empty() {
+            return None;
+        }
+        let mut out = Self {
+            names,
+            fields: Vec::new(),
+            conditional: false,
+        };
+        out.read_body(body, source, "");
+        Some(out)
+    }
+
+    fn read_body(&mut self, body: tree_sitter::Node<'_>, source: &[u8], prefix: &str) {
+        use crate::server::sensors::qnx_c::{declared_name, text};
+
+        let mut cursor = body.walk();
+        for node in body.named_children(&mut cursor) {
+            if node.kind().starts_with("preproc_") {
+                // Every branch's members are candidates. The flag says the
+                // list is not one definite layout.
+                if matches!(
+                    node.kind(),
+                    "preproc_if"
+                        | "preproc_ifdef"
+                        | "preproc_else"
+                        | "preproc_elif"
+                        | "preproc_elifdef"
+                ) {
+                    self.conditional = true;
+                    self.read_body(node, source, prefix);
+                }
+                continue;
+            }
+            if node.kind() != "field_declaration" {
+                continue;
+            }
+            let Some(ty) = node.child_by_field_name("type") else {
+                continue;
+            };
+            let nested = ty
+                .child_by_field_name("body")
+                .filter(|_| matches!(ty.kind(), "struct_specifier" | "union_specifier"));
+            let mut inner = node.walk();
+            let declarators: Vec<_> = node
+                .children_by_field_name("declarator", &mut inner)
+                .collect();
+            if declarators.is_empty() {
+                // An anonymous member: its fields belong to the parent.
+                if let Some(nested) = nested {
+                    self.read_body(nested, source, prefix);
+                }
+                continue;
+            }
+            for declarator in declarators {
+                let Some(name) = declared_name(declarator, source) else {
+                    continue;
+                };
+                let shape = squeeze(&text(declarator, source).replacen(&name, "", 1));
+                let path = format!("{prefix}{name}");
+                if let Some(nested) = nested.filter(|_| !shape.contains('*')) {
+                    self.read_body(nested, source, &format!("{path}{shape}."));
+                    continue;
+                }
+                let width = declarator
+                    .next_sibling()
+                    .filter(|next| next.kind() == "bitfield_clause")
+                    .map(|width| squeeze(text(width, source)))
+                    .unwrap_or_default();
+                let mut base = squeeze(text(ty, source));
+                let qualifiers = ["struct ", "union ", "enum "];
+                if let Some(tag) = qualifiers.iter().find_map(|q| base.strip_prefix(q)) {
+                    base = tag.split(['{', ' ']).next().unwrap_or(tag).to_owned();
+                }
+                self.fields.push(CField {
+                    path,
+                    c_type: format!("{base}{shape}{width}"),
+                    line: node.start_position().row as u32 + 1,
+                });
+            }
+        }
+    }
+
+    /// Append the fields with nested named structs expanded. Returns whether
+    /// any part of the layout depends on the preprocessor.
+    fn flatten(&self, all: &[Self], prefix: &str, depth: u8, out: &mut Vec<CField>) -> bool {
+        let mut conditional = self.conditional;
+        for field in &self.fields {
+            let (base, shape) = field.c_type.split_at(
+                field
+                    .c_type
+                    .find(['[', '*', ':'])
+                    .unwrap_or(field.c_type.len()),
+            );
+            let nested = all
+                .iter()
+                .find(|s| s.names.iter().any(|name| name == base))
+                .filter(|_| depth < 8 && !shape.contains('*'));
+            match nested {
+                Some(nested) => {
+                    let prefix = format!("{prefix}{}{shape}.", field.path);
+                    conditional |= nested.flatten(all, &prefix, depth + 1, out);
+                }
+                None => out.push(CField {
+                    path: format!("{prefix}{}", field.path),
+                    ..field.clone()
+                }),
+            }
+        }
+        conditional
+    }
+}
+
+fn squeeze(text: &str) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    words
+        .join(" ")
+        .replace(" [", "[")
+        .replace("[ ", "[")
+        .replace(" ]", "]")
+        .replace("* ", "*")
+        .replace(": ", ":")
+}
+
+/// `items[4].id` is the path `items` / any item / `id`.
+fn c_json_path(path: &str) -> JsonPath {
+    let mut out = Vec::new();
+    for part in path.split('.') {
+        let name = part.split('[').next().unwrap_or(part);
+        out.push(PathSegment::Name(name.to_owned()));
+        out.extend(part.matches('[').map(|_| PathSegment::ArrayItems));
+    }
+    JsonPath(out)
+}
+
+/// The coarse type the generic contract views show. The exact C spelling is
+/// in [`QnxStructFact`], which is what layout comparison reads.
+fn c_type_desc(c_type: &str) -> TypeDesc {
+    if let Some(open) = c_type.find('[') {
+        return TypeDesc::Array(Box::new(c_type_desc(&c_type[..open])));
+    }
+    let base = c_type.split(':').next().unwrap_or(c_type).trim();
+    match base {
+        "char" | "char*" | "const char*" => TypeDesc::String,
+        "float" | "double" | "long double" => TypeDesc::Number,
+        "bool" | "_Bool" => TypeDesc::Boolean,
+        "size_t" | "ssize_t" | "off_t" | "time_t" | "pid_t" => TypeDesc::Integer,
+        _ if base.ends_with('*') => TypeDesc::Unknown,
+        _ if ["int", "uint"].iter().any(|kind| {
+            base.strip_prefix(kind)
+                .and_then(|rest| rest.strip_suffix("_t"))
+                .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit()))
+        }) =>
+        {
+            TypeDesc::Integer
+        }
+        _ if base.split(' ').all(|word| {
+            matches!(
+                word,
+                "unsigned" | "signed" | "int" | "short" | "long" | "char"
+            )
+        }) =>
+        {
+            TypeDesc::Integer
+        }
+        _ => TypeDesc::Unknown,
+    }
 }
 
 /// One field extracted from a payload schema.
@@ -85,6 +346,7 @@ pub fn parse_avro_schema(content: &str) -> Option<ParsedPayloadSchema> {
         name,
         topic,
         fields,
+        c_layout: None,
     })
 }
 
@@ -209,6 +471,7 @@ pub fn parse_json_schema(content: &str) -> Option<ParsedPayloadSchema> {
         name: title,
         topic,
         fields,
+        c_layout: None,
     })
 }
 
@@ -418,6 +681,7 @@ impl<'a> ProtoMessageParser<'a> {
                     name,
                     topic: None,
                     fields,
+                    c_layout: None,
                 });
             }
         }
@@ -513,6 +777,7 @@ impl<'a> ProtoMessageParser<'a> {
                         name,
                         topic: None,
                         fields,
+                        c_layout: None,
                     });
                 }
                 Frame::Oneof | Frame::Skip => {}
@@ -913,5 +1178,133 @@ mod tests {
         assert_eq!(s.name, "OrderSubmitted");
         let field_names: Vec<String> = s.fields.iter().map(|f| f.path.to_string()).collect();
         assert_eq!(field_names, vec!["order_id", "user_id", "tag_ids[]"]);
+    }
+
+    #[test]
+    fn parses_c_typedef_struct_fields_in_declaration_order() {
+        let schemas =
+            parse_c_structs("typedef struct sensor_msg { int type; char value[8]; } sensor_msg_t;");
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].name, "sensor_msg_t");
+        let names: Vec<String> = schemas[0]
+            .fields
+            .iter()
+            .map(|field| field.path.to_string())
+            .collect();
+        assert_eq!(names, vec!["type", "value"]);
+        assert!(schemas[0]
+            .fields
+            .iter()
+            .all(|field| field.meta.ty != TypeDesc::Unknown));
+        assert!(matches!(schemas[0].fields[1].meta.ty, TypeDesc::Array(_)));
+    }
+
+    #[test]
+    fn parses_multiple_c_typedef_structs_from_one_header() {
+        let schemas = parse_c_structs(
+            "typedef struct { int first; } first_t;\ntypedef struct second { char second; } second_t;",
+        );
+        assert_eq!(
+            schemas
+                .iter()
+                .map(|schema| schema.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first_t", "second_t"]
+        );
+    }
+
+    #[test]
+    fn marks_c_structs_with_preprocessor_branches_conditional() {
+        let schemas = parse_c_structs(
+            "typedef struct {\n#if defined(QNX_TARGET)\n int qnx_value;\n#else\n int host_value;\n#endif\n} message_t;",
+        );
+        assert_eq!(schemas.len(), 1);
+        assert!(schemas[0].c_layout.as_ref().unwrap().conditional);
+        assert_eq!(
+            schemas[0]
+                .fields
+                .iter()
+                .map(|field| field.path.to_string())
+                .collect::<Vec<_>>(),
+            vec!["qnx_value", "host_value"]
+        );
+    }
+
+    #[test]
+    fn parses_nested_c_struct_and_union_paths() {
+        let schemas = parse_c_structs(
+            "typedef struct { struct { int type; int subtype; } hdr; union { int value; char bytes[4]; } data; } msg_t;",
+        );
+        assert_eq!(schemas.len(), 1);
+        let paths = schemas[0]
+            .fields
+            .iter()
+            .map(|field| field.path.to_string())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&"hdr.type".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"hdr.subtype".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"data.value".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"data.bytes".to_owned()), "{paths:?}");
+    }
+
+    /// `(conditional, ["path: c_type", ..])` of the last struct.
+    fn layout(header: &str) -> (bool, Vec<String>) {
+        let schema = parse_c_structs(header).pop().expect("a struct");
+        let layout = schema.c_layout.expect("a C layout");
+        let fields = layout.fields.iter();
+        (
+            layout.conditional,
+            fields
+                .map(|f| format!("{}: {}", f.path, f.c_type))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_include_guard_does_not_make_a_struct_conditional() {
+        let (conditional, _) =
+            layout("#ifndef A_H\n#define A_H\ntypedef struct { int a; } a_t;\n#endif\n");
+        assert!(!conditional);
+    }
+
+    #[test]
+    fn the_c_layout_keeps_widths_pointers_and_array_sizes() {
+        let (_, fields) = layout(
+            "struct req { const struct iovec *iov; uint8_t a , b [ 4 ][2]; unsigned int f : 3; };",
+        );
+        assert_eq!(
+            fields,
+            [
+                "iov: const struct iovec*",
+                "a: uint8_t",
+                "b: uint8_t[4][2]",
+                "f: unsigned int:3"
+            ]
+            .map(|f| f.replace("const struct ", ""))
+        );
+        let schema = parse_c_structs("struct req { uint16_t a; };")
+            .pop()
+            .unwrap();
+        assert_eq!(schema.name, "req");
+        assert_eq!(schema.fields[0].meta.ty, TypeDesc::Integer);
+    }
+
+    /// A change to `hdr_t` moves the bytes of every message that embeds it.
+    #[test]
+    fn an_embedded_struct_of_the_same_header_is_expanded() {
+        let (conditional, fields) = layout(
+            "typedef struct {\n int type;\n#ifdef X\n int x;\n#endif\n} hdr_t;\ntypedef struct { hdr_t hdr; hdr_t old[2]; hdr_t *next; } msg_t;",
+        );
+        assert!(conditional, "the embedded layout is conditional");
+        assert_eq!(
+            fields,
+            [
+                "hdr.type: int",
+                "hdr.x: int",
+                "old[2].type: int",
+                "old[2].x: int",
+                "next: hdr_t*"
+            ]
+        );
     }
 }

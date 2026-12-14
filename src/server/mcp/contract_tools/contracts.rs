@@ -42,11 +42,14 @@ use super::{ContractToolEntry, ContractToolFuture, ToolOutcome};
 use crate::federation::contracts::index::{
     ConsumerResolution, ConsumerTarget, ContractIndex, Endpoint, EndpointId, UnresolvedReason,
 };
+use crate::federation::contracts::joiner::qnx::path_covers as qnx_path_covers;
 use crate::federation::contracts::key_compat::{
     keys_compatible, methods_compatible, templates_compatible,
 };
 use crate::federation::contracts::model::MethodSpec;
-use crate::federation::contracts::model::{ContractKey, Direction, ServiceName};
+use crate::federation::contracts::model::{
+    ContractFact, ContractKey, Direction, ServiceName, TopicConsumerKind,
+};
 use crate::federation::contracts::route_match::{match_route, MatchOutcome};
 use crate::federation::graph_backend::GraphBackend;
 use crate::federation::repo_id::GlobalId;
@@ -75,6 +78,299 @@ inventory::submit!(ContractToolEntry {
     name: "check_binding",
     handler: check_binding_handle,
 });
+inventory::submit!(ContractToolEntry {
+    name: "get_qnx_ipc_map",
+    handler: get_qnx_ipc_map_handle,
+});
+
+/// QNX namespace projection over the live or pinned contract index.
+pub fn get_qnx_ipc_map_handle<'a>(ctx: &'a McpContext<'a>, args: Value) -> ContractToolFuture<'a> {
+    let args_map = object_or_empty(args);
+    let started = Instant::now();
+    Box::pin(async move {
+        if let Err(details) = check_api_version(&args_map) {
+            return Ok(error_outcome(
+                "unsupported_api_version",
+                "api_version not served",
+                Some(details),
+                &snapshot_label(&args_map),
+                started,
+            ));
+        }
+        match run_get_qnx_ipc_map(ctx, args_map, started).await {
+            Ok(outcome) | Err(outcome) => Ok(outcome),
+        }
+    })
+}
+
+async fn run_get_qnx_ipc_map(
+    ctx: &McpContext<'_>,
+    args_map: Map<String, Value>,
+    started: Instant,
+) -> Result<ToolOutcome, ToolOutcome> {
+    let resolved = resolve_view(ctx, &args_map, started).await?;
+    let snapshot = snapshot_label(&args_map);
+    let Some(index) = resolved.index() else {
+        let data = json!({"hubs": [], "unresolved": [], "scope": resolved.scope()});
+        let envelope = success_envelope_with_view(
+            data.clone(),
+            resolved.label(),
+            resolved.reproducible(),
+            resolved.view_info(),
+            started,
+        );
+        return Ok(outcome(
+            envelope,
+            &data,
+            "# QNX IPC map (0 namespace paths)".to_owned(),
+        ));
+    };
+    let repo_filter = args_map.get("repo").and_then(Value::as_str);
+    let prefix = args_map.get("path_prefix").and_then(Value::as_str);
+    let include_system = args_map
+        .get("include_system")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let graph = resolved.backend();
+    let mut hubs = Vec::new();
+    for (endpoint_id, endpoint) in &index.endpoints {
+        let ContractKey::Topic { broker, name } = &endpoint_id.1 else {
+            continue;
+        };
+        if broker != "qnx" || prefix.is_some_and(|p| !name.starts_with(p)) {
+            continue;
+        }
+        if !include_system && endpoint_id.0 .0 == "qnx-system" {
+            continue;
+        }
+        if let Some(repo) = repo_filter {
+            let provider_match = endpoint
+                .providers
+                .iter()
+                .any(|provider| provider.node_id.repo_id() == repo);
+            let consumer_match = index.consumers.values().flatten().any(|consumer| {
+                consumer.call_id.repo_id() == repo && consumer.bound_endpoints.contains(endpoint_id)
+            });
+            if !provider_match && !consumer_match {
+                continue;
+            }
+        }
+        let servers: Vec<_> = endpoint
+            .providers
+            .iter()
+            .flat_map(|provider| {
+                let sites = facts_of(graph.as_ref(), &provider.node_id)
+                    .into_iter()
+                    .find_map(|fact| match fact {
+                        ContractFact::QnxServer(server) => Some(server.sites),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                sites.into_iter().map(|site| {
+                    let mut value = evidence_ref(&provider.node_id, &site.path, site.line);
+                    value["call"] = json!(site.call);
+                    value["directory"] = json!(site.directory);
+                    value["default_path"] = json!(site.default_path);
+                    value
+                })
+            })
+            .collect();
+        let clients = qnx_clients(index, graph.as_ref(), endpoint_id, name);
+        let payload = qnx_payload_structs(index, graph.as_ref(), endpoint_id);
+        let waits = index
+            .qnx_waitfors
+            .iter()
+            .filter(|(_, wait)| wait.path == *name)
+            .map(|(id, wait)| json!({"binary": wait.binary, "buildfile": wait.buildfile, "line": wait.line, "site": id.to_string()}))
+            .collect::<Vec<_>>();
+        let image_buildfiles: std::collections::BTreeSet<_> = index
+            .qnx_waitfors
+            .iter()
+            .filter(|(_, wait)| wait.path == *name)
+            .map(|(_, wait)| wait.buildfile.as_str())
+            .collect();
+        let image = index
+            .qnx_image_entries
+            .iter()
+            .filter(|(_, entry)| image_buildfiles.contains(entry.buildfile.as_str()))
+            .map(|(id, entry)| json!({"target": entry.target, "buildfile": entry.buildfile, "line": entry.line, "site": id.to_string()}))
+            .collect::<Vec<_>>();
+        hubs.push(json!({
+            "name": name,
+            "service": endpoint_id.0 .0,
+            "servers": servers,
+            "clients": clients,
+            "payload": payload,
+            "image": image,
+            "waitfor": waits,
+        }));
+    }
+    hubs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let mut qnx_consumers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    graph
+        .visit_nodes(&mut |node| {
+            let qnx = node.contract.iter().any(
+                |fact| matches!(fact, ContractFact::TopicConsumer(topic) if topic.broker == "qnx"),
+            );
+            if qnx {
+                qnx_consumers.insert(node.id.clone());
+            }
+        })
+        .map_err(|error| {
+            error_outcome(
+                "invalid_argument",
+                format!("could not read graph nodes: {error}"),
+                None,
+                &snapshot,
+                started,
+            )
+        })?;
+    let unresolved = index
+        .consumers
+        .values()
+        .flatten()
+        .filter(|consumer| {
+            qnx_consumers.contains(consumer.call_id.as_str())
+                && matches!(
+                    consumer.target.as_ref(),
+                    Some(ConsumerTarget::Unresolved { .. })
+                )
+        })
+        .map(|consumer| {
+            let reason = match &consumer.target {
+                Some(ConsumerTarget::Unresolved { reason, .. }) => format!("{reason:?}"),
+                _ => "Unknown".to_owned(),
+            };
+            let mut value = evidence_ref_from_call(&consumer.call_id);
+            value["reason"] = json!(reason);
+            value
+        })
+        .collect::<Vec<_>>();
+    let mut data = json!({"hubs": hubs, "unresolved": unresolved});
+    data["scope"] = resolved.scope().clone();
+    let envelope = success_envelope_with_view(
+        data.clone(),
+        resolved.label(),
+        resolved.reproducible(),
+        resolved.view_info(),
+        started,
+    );
+    let text = format!("# QNX IPC map ({} namespace paths)", hubs.len());
+    Ok(outcome(envelope, &data, text))
+}
+
+fn facts_of(backend: &dyn GraphBackend, id: &GlobalId) -> Vec<ContractFact> {
+    backend
+        .get_node(id.as_str())
+        .ok()
+        .flatten()
+        .map(|node| node.contract)
+        .unwrap_or_default()
+}
+
+/// `<repo>/<path>`: the header may live in neither the server's nor the
+/// client's repository.
+pub(super) fn qnx_header(schema: &GlobalId) -> String {
+    format!("{}/{}", schema.repo_id(), schema.path().unwrap_or_default())
+}
+
+/// One entry per client site and kind: an open and a send on one line differ.
+fn qnx_clients(
+    index: &crate::federation::contracts::index::ContractIndex,
+    backend: &dyn GraphBackend,
+    endpoint_id: &EndpointId,
+    path: &str,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (call_id, resolutions) in &index.consumers {
+        let Some(consumer) = resolutions
+            .iter()
+            .find(|resolution| resolution.bound_endpoints.contains(endpoint_id))
+        else {
+            continue;
+        };
+        let (binding, confidence) = match &consumer.target {
+            Some(ConsumerTarget::Internal) => ("internal", 1.0),
+            Some(ConsumerTarget::Binds {
+                provenance: crate::schema::EdgeProvenance::Confirmed { .. },
+                confidence,
+                ..
+            }) => ("confirmed", *confidence),
+            Some(ConsumerTarget::Binds {
+                provenance: crate::schema::EdgeProvenance::Heuristic { .. },
+                confidence,
+                ..
+            }) => ("prefix", *confidence),
+            Some(ConsumerTarget::Binds { confidence, .. }) => ("exact", *confidence),
+            _ => continue,
+        };
+        for fact in facts_of(backend, call_id) {
+            let ContractFact::TopicConsumer(topic) = fact else {
+                continue;
+            };
+            if topic.broker != "qnx" || !qnx_path_covers(path, &topic.name) {
+                continue;
+            }
+            let site_kind = match topic.kind {
+                TopicConsumerKind::QnxSend => "send",
+                TopicConsumerKind::QnxWaitFor => "waitfor",
+                _ => "connect",
+            };
+            let association = (site_kind == "send")
+                .then(|| index.qnx_payloads.get(call_id))
+                .flatten()
+                .and_then(|all| all.iter().find(|a| a.endpoint == *endpoint_id));
+            let mut value = evidence_ref_from_call(call_id);
+            value["service"] = json!(consumer.service.0);
+            value["site_kind"] = json!(site_kind);
+            value["opens"] = json!(topic.name);
+            value["struct"] = json!(association.map(|a| a.type_name.as_str()));
+            value["association"] = json!(association.map(|a| a.association.as_str()));
+            value["binding"] = json!(binding);
+            value["confidence"] = json!(confidence);
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The structs sent on a path, as its server defines them, in layout order.
+fn qnx_payload_structs(
+    index: &crate::federation::contracts::index::ContractIndex,
+    backend: &dyn GraphBackend,
+    endpoint_id: &EndpointId,
+) -> Vec<Value> {
+    let associations = || {
+        index
+            .qnx_payloads
+            .values()
+            .flatten()
+            .filter(|a| a.endpoint == *endpoint_id)
+    };
+    let schemas: std::collections::BTreeSet<&GlobalId> =
+        associations().filter_map(|a| a.schema.as_ref()).collect();
+    schemas
+        .into_iter()
+        .filter_map(|schema| {
+            let layout = crate::federation::contracts::qnx_layout::struct_layout(backend, schema)?;
+            let copies: std::collections::BTreeSet<&GlobalId> = associations()
+                .filter(|a| a.schema.as_ref() == Some(schema))
+                .filter_map(|a| a.local_schema.as_ref())
+                .filter(|local| *local != schema)
+                .collect();
+            Some(json!({
+                "schema": schema.name().unwrap_or_default(),
+                "defined_in": qnx_header(schema),
+                "conditional": layout.conditional,
+                "fields": layout.fields.iter().map(|field| json!({
+                    "path": field.path,
+                    "type": field.c_type,
+                })).collect::<Vec<_>>(),
+                "copies": copies.into_iter().map(qnx_header).collect::<Vec<_>>(),
+            }))
+        })
+        .collect()
+}
 
 /// `list_contracts` async handler.
 pub fn list_contracts_handle<'a>(ctx: &'a McpContext<'a>, args: Value) -> ContractToolFuture<'a> {
@@ -1391,6 +1687,8 @@ pub(crate) fn unresolved_reason_label(r: UnresolvedReason) -> &'static str {
         ExternalSchemaRef => "external_schema_ref",
         FrontendValueUnclassified => "frontend_value_unclassified",
         NotACall => "not_a_call",
+        RelativePath => "relative_path",
+        RemoteNode => "remote_node",
     }
 }
 

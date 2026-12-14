@@ -336,6 +336,13 @@ pub const CAPABILITIES: &[Capability] = &[
         "the change crosses a repository boundary (pin repo_id when names collide)",
     ),
     c(
+        "get_qnx_ipc_map",
+        Package::Federation,
+        Level::Power,
+        "QNX namespace registrations, clients, payloads, image entries and unresolved sites",
+        "mapping QNX message-passing paths across the federation",
+    ),
+    c(
         "list_repos",
         Package::Federation,
         Level::Power,

@@ -3166,6 +3166,67 @@
     }
   },
   {
+    "description": "QNX namespace paths with server sites, client sites, payload fields, mkifs image entries, and waitfor dependencies.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "api_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "include_system": {
+          "default": false,
+          "type": "boolean"
+        },
+        "path_prefix": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "snapshot": {
+          "description": "live or a prepared snapshot id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "title": "get_qnx_ipc_map input",
+      "type": "object"
+    },
+    "name": "get_qnx_ipc_map",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "hubs": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "type": "object"
+        },
+        "unresolved": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hubs",
+        "unresolved",
+        "scope"
+      ],
+      "title": "get_qnx_ipc_map data",
+      "type": "object"
+    }
+  },
+  {
     "description": "Providers, schema fields, and bound consumers for one endpoint (§12).",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -4522,6 +4583,14 @@
               "affected": {
                 "type": "array"
               },
+              "class": {
+                "enum": [
+                  "Verified",
+                  "NeedsInvestigation",
+                  "NoKnownImpact"
+                ],
+                "type": "string"
+              },
               "compat": {
                 "enum": [
                   "Compatible",
@@ -4579,6 +4648,45 @@
               },
               "paths": {
                 "type": "array"
+              },
+              "qnx": {
+                "properties": {
+                  "change": {
+                    "enum": [
+                      "LayoutChanged",
+                      "DefinitionMismatch"
+                    ],
+                    "type": "string"
+                  },
+                  "conditional": {
+                    "type": "boolean"
+                  },
+                  "fields_new": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "fields_old": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "header": {
+                    "type": "string"
+                  },
+                  "sites": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "struct": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               },
               "side": {
                 "enum": [
