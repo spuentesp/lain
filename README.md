@@ -163,6 +163,36 @@ organization-wide search and cross-repository blast-radius queries. The
 failure states. After a federation schema upgrade, run `lain reindex` to
 rebuild the on-disk graph from the sources.
 
+## QNX message passing
+
+On QNX, processes talk by copying C structs as raw memory. Insert a field into
+a struct and every client that still uses the old layout breaks. It still
+compiles, and unless the server checks the message size, the server reads wrong
+values with no error. Lain links each server
+(`resmgr_attach`, `name_attach`) to its clients (`open`, `name_open`,
+`MsgSend`) across repositories, with the struct each one sends:
+
+- `get_qnx_ipc_map` lists servers, clients, struct layouts and the calls it
+  could not resolve, with the reason.
+- `diff_contracts` separates clients that a rebuild fixes (`LayoutChanged`)
+  from clients whose own copy of the struct is now wrong
+  (`DefinitionMismatch`).
+
+To check the results against a running system, install QNX SDP 8.0 (a free
+non-commercial licence is enough) and `qemu-system-x86_64`. This compiles the
+test system with `qcc`, boots it on QNX 8.0 (x86_64) and compares it with what
+Lain reports:
+
+```bash
+source ~/qnx800/qnxsdp-env.sh
+tests/fixtures/qnx/qemu/run.sh /tmp/qnx-out               # the paths match
+tests/fixtures/qnx/qemu/run.sh /tmp/qnx-out insert-flags  # so does the broken client
+```
+
+[Protocol coverage](docs/protocol-coverage.md#qnx-message-passing) has the
+rules and limits. [Parallax](https://github.com/spuentesp/parallax) shows the
+same data in a web app.
+
 ## Check the graph
 
 From a source checkout:

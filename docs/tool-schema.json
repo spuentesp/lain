@@ -3166,7 +3166,7 @@
     }
   },
   {
-    "description": "QNX namespace paths with server sites, client sites, payload fields, mkifs image entries, and waitfor dependencies.",
+    "description": "QNX message passing: use this before changing a QNX message struct or path. For each /dev path: the server, every client send site, the struct each one sends with its fields in order, and which repos keep their own copy of the struct (a rebuild does not fix those). Also mkifs image entries, waitfor dependencies and unresolved calls.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

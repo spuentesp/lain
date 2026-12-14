@@ -223,7 +223,7 @@ pub const CONTRACT_TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "get_qnx_ipc_map",
-        description: "QNX namespace paths with server sites, client sites, payload fields, mkifs image entries, and waitfor dependencies.",
+        description: "QNX message passing: use this before changing a QNX message struct or path. For each /dev path: the server, every client send site, the struct each one sends with its fields in order, and which repos keep their own copy of the struct (a rebuild does not fix those). Also mkifs image entries, waitfor dependencies and unresolved calls.",
         required_args: &["snapshot"],
         optional_args: &["repo", "path_prefix", "include_system"],
         input_schema: Some(include_str!("contract_tools/schemas/get_qnx_ipc_map.in.json")),
