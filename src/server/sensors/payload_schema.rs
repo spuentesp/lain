@@ -15,7 +15,7 @@ use crate::federation::contracts::model::{
 use crate::server::sensors::util_tokenize::{
     find_matching_close, join_continued_lines, starts_with_keyword, strip_comments, CommentSyntax,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A parsed payload schema extracted from a schema file.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,10 +39,23 @@ pub fn parse_c_structs(content: &str) -> Vec<ParsedPayloadSchema> {
     let source = content.as_bytes();
     let mut structs: Vec<CStruct> = Vec::new();
     visit(tree.root_node(), &mut |node| {
-        if node.kind() == "struct_specifier" {
+        if matches!(node.kind(), "struct_specifier" | "union_specifier") {
             structs.extend(CStruct::read(node, source));
         }
     });
+    let names = CNames::read(tree.root_node(), source);
+    for item in &mut structs {
+        for tag in item.names.clone() {
+            for alias in names.tag_typedefs.get(&tag).into_iter().flatten() {
+                if !item.names.contains(alias) {
+                    item.names.push(alias.clone());
+                }
+            }
+        }
+        for field in &mut item.fields {
+            field.c_type = names.resolve(&field.c_type);
+        }
+    }
     structs
         .iter()
         .map(|item| {
@@ -65,6 +78,7 @@ pub fn parse_c_structs(content: &str) -> Vec<ParsedPayloadSchema> {
                     })
                     .collect(),
                 c_layout: Some(QnxStructFact {
+                    aliases: item.names[1..].to_vec(),
                     conditional,
                     fields: fields
                         .into_iter()
@@ -77,6 +91,111 @@ pub fn parse_c_structs(content: &str) -> Vec<ParsedPayloadSchema> {
             }
         })
         .collect()
+}
+
+/// What a header's macros and typedefs stand for, when there is one answer.
+#[derive(Default)]
+struct CNames {
+    /// `#define LEN 16`. `None` after a second, different value.
+    sizes: BTreeMap<String, Option<String>>,
+    /// `typedef uint16_t reading_t;`, with the same rule.
+    scalars: BTreeMap<String, Option<String>>,
+    /// `typedef struct req req_t;`, by tag.
+    tag_typedefs: BTreeMap<String, Vec<String>>,
+}
+
+impl CNames {
+    fn read(root: tree_sitter::Node<'_>, source: &[u8]) -> Self {
+        use crate::server::sensors::qnx_c::{text, visit};
+
+        fn record(names: &mut BTreeMap<String, Option<String>>, name: &str, value: &str) {
+            names
+                .entry(name.to_owned())
+                .and_modify(|known| {
+                    if known.as_deref() != Some(value) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(value.to_owned()));
+        }
+
+        let mut out = Self::default();
+        visit(root, &mut |node| match node.kind() {
+            "preproc_def" => {
+                let name = node.child_by_field_name("name");
+                let value = node.child_by_field_name("value");
+                if let (Some(name), Some(value)) = (name, value) {
+                    record(
+                        &mut out.sizes,
+                        text(name, source),
+                        text(value, source).trim(),
+                    );
+                }
+            }
+            "type_definition" => {
+                let Some(ty) = node.child_by_field_name("type") else {
+                    return;
+                };
+                let mut cursor = node.walk();
+                let names = node
+                    .children_by_field_name("declarator", &mut cursor)
+                    .filter(|declarator| declarator.kind() == "type_identifier")
+                    .map(|declarator| text(declarator, source));
+                let is_scalar = matches!(
+                    ty.kind(),
+                    "primitive_type" | "sized_type_specifier" | "type_identifier"
+                );
+                let tag = ty
+                    .child_by_field_name("name")
+                    .filter(|_| ty.child_by_field_name("body").is_none())
+                    .filter(|_| matches!(ty.kind(), "struct_specifier" | "union_specifier"));
+                for name in names {
+                    if is_scalar {
+                        record(&mut out.scalars, name, &squeeze(text(ty, source)));
+                    } else if let Some(tag) = tag {
+                        out.tag_typedefs
+                            .entry(text(tag, source).to_owned())
+                            .or_default()
+                            .push(name.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+
+    /// `c_type` with its typedef and array sizes replaced by what they mean.
+    fn resolve(&self, c_type: &str) -> String {
+        let (base, shape) = split_shape(c_type);
+        let mut base = base;
+        for _ in 0..8 {
+            match self.scalars.get(base) {
+                Some(Some(next)) => base = next,
+                _ => break,
+            }
+        }
+        let mut out = base.to_owned();
+        let mut rest = shape;
+        while let Some((before, after)) = rest.split_once('[') {
+            let Some((size, tail)) = after.split_once(']') else {
+                break;
+            };
+            let value = match self.sizes.get(size) {
+                Some(Some(value)) if value.starts_with(|c: char| c.is_ascii_digit()) => value,
+                _ => size,
+            };
+            out.push_str(&format!("{before}[{value}]"));
+            rest = tail;
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// `char[16]` is `char` and `[16]`.
+fn split_shape(c_type: &str) -> (&str, &str) {
+    c_type.split_at(c_type.find(['[', '*', ':']).unwrap_or(c_type.len()))
 }
 
 /// One struct as written. `names[0]` is the name a schema gets: the typedef
@@ -202,12 +321,7 @@ impl CStruct {
     fn flatten(&self, all: &[Self], prefix: &str, depth: u8, out: &mut Vec<CField>) -> bool {
         let mut conditional = self.conditional;
         for field in &self.fields {
-            let (base, shape) = field.c_type.split_at(
-                field
-                    .c_type
-                    .find(['[', '*', ':'])
-                    .unwrap_or(field.c_type.len()),
-            );
+            let (base, shape) = split_shape(&field.c_type);
             let nested = all
                 .iter()
                 .find(|s| s.names.iter().any(|name| name == base))
@@ -1076,6 +1190,67 @@ fn classify_proto_type(name: &str) -> TypeDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `name: field type, ..` of each struct a header declares.
+    fn c_structs(header: &str) -> Vec<String> {
+        parse_c_structs(header)
+            .into_iter()
+            .map(|parsed| {
+                let layout = parsed.c_layout.unwrap();
+                let names = std::iter::once(parsed.name).chain(layout.aliases);
+                let fields: Vec<_> = layout
+                    .fields
+                    .iter()
+                    .map(|field| format!("{} {}", field.path, field.c_type))
+                    .collect();
+                format!(
+                    "{}: {}",
+                    names.collect::<Vec<_>>().join("/"),
+                    fields.join(", ")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_struct_is_known_by_its_tag_and_by_every_typedef() {
+        assert_eq!(
+            c_structs("typedef struct req { int a; } req_t;\n"),
+            ["req_t/req: a int"]
+        );
+        assert_eq!(
+            c_structs(
+                "struct req { int a; };\ntypedef struct req req_t;\ntypedef struct req *req_p;\n"
+            ),
+            ["req/req_t: a int"]
+        );
+    }
+
+    #[test]
+    fn a_named_union_is_expanded_like_a_struct() {
+        assert_eq!(
+            c_structs(
+                "union body { int a; char b[4]; };\nstruct msg { int type; union body u; };\n"
+            ),
+            [
+                "body: a int, b char[4]",
+                "msg: type int, u.a int, u.b char[4]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_array_size_and_a_scalar_typedef_are_read_through_their_name() {
+        assert_eq!(
+            c_structs("#define LEN 16\ntypedef uint16_t reading_t;\nstruct msg { char name[LEN]; reading_t r[2]; other_t o; int x[MISSING]; };\n"),
+            ["msg: name char[16], r uint16_t[2], o other_t, x int[MISSING]"]
+        );
+        assert_eq!(
+            c_structs("#ifdef A\n#define LEN 16\n#else\n#define LEN 32\n#endif\nstruct msg { char name[LEN]; };\n"),
+            ["msg: name char[LEN]"],
+            "two values: the size is not known"
+        );
+    }
 
     #[test]
     fn test_parse_avro_schema() {

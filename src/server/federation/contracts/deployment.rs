@@ -73,28 +73,43 @@ pub fn parse_qnx_buildfile(text: &str) -> QnxBuildfile {
             index += 1;
             continue;
         }
-        if line.starts_with("[+script]") {
+        let (attributes, rest) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .map_or(("", line), |(attributes, rest)| (attributes, rest.trim()));
+        let inline = rest
+            .split_once('=')
+            .filter(|(_, value)| value.trim_start().starts_with('{'));
+        if let Some((target, first)) = inline {
+            let target = target.trim();
+            // A script and a boot file (`.bootstrap`) are not programs.
+            if attributes != "+script" && !target.is_empty() && !target.starts_with('.') {
+                result.entries.push(QnxImageEntry {
+                    target: target.to_owned(),
+                    line: line_number,
+                });
+            }
             let mut block = Vec::new();
             let mut depth = 0_i32;
-            let mut opened = false;
-            while index < lines.len() {
-                let current = lines[index];
-                opened |= current.contains('{');
+            let mut current = first;
+            loop {
                 depth += current.matches('{').count() as i32;
                 depth -= current.matches('}').count() as i32;
                 block.push((index as u32 + 1, current.trim()));
                 index += 1;
-                if opened && depth <= 0 {
+                if depth <= 0 || index >= lines.len() {
                     break;
                 }
+                current = lines[index];
             }
             let commands: Vec<_> = block
                 .iter()
                 .filter_map(|(line, value)| {
                     let value = value.trim();
-                    if value == "{" || value == "}" || value.starts_with("[+script]") {
+                    if value == "{" || value == "}" {
                         return None;
                     }
+                    let value = value.strip_prefix("{ ").unwrap_or(value);
                     let value = value
                         .strip_suffix(" {")
                         .or_else(|| value.strip_suffix(" }"))
@@ -127,14 +142,10 @@ pub fn parse_qnx_buildfile(text: &str) -> QnxBuildfile {
             continue;
         }
 
-        let without_attrs = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.split_once(']').map(|(_, tail)| tail.trim()))
-            .unwrap_or(line);
-        let target = without_attrs
+        let target = rest
             .split_once('=')
             .map(|(target, _)| target.trim())
-            .unwrap_or(without_attrs)
+            .unwrap_or(rest)
             .split_whitespace()
             .next()
             .unwrap_or_default();
@@ -307,6 +318,32 @@ mod tests {
         assert_eq!(parsed.waits.len(), 1);
         assert_eq!(parsed.waits[0].path, "${DEVICE_PATH}");
         assert_eq!(parsed.waits[0].binary, None);
+    }
+
+    #[test]
+    fn qnx_buildfile_reads_an_inline_file_as_one_entry() {
+        let parsed = parse_qnx_buildfile(
+            "[virtual=x86_64,multiboot] .bootstrap = {\n startup-x86 -v\n}\n[perms=0555] check.sh = {\necho \"=== a\"\nwaitfor /dev/sensor\nif true; then { brake-client; } fi\n}\nnotes = { one line }\n[type=link] ls=toybox\nbrake-client\n",
+        );
+        let targets: Vec<_> = parsed
+            .entries
+            .iter()
+            .map(|e| (e.target.as_str(), e.line))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("check.sh", 4),
+                ("notes", 9),
+                ("ls", 10),
+                ("brake-client", 11)
+            ]
+        );
+        assert_eq!(parsed.waits.len(), 1);
+        assert_eq!(
+            (parsed.waits[0].path.as_str(), parsed.waits[0].line),
+            ("/dev/sensor", 6)
+        );
     }
 
     fn owner() -> ServiceName {

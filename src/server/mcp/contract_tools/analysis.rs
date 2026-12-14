@@ -437,6 +437,13 @@ async fn run_diff_contracts(
             backend: head_fed.backend.as_ref(),
         },
     );
+    // A raw memory message has no fallback for a client nobody found, so an
+    // unresolved call that may go to a changed path leaves the list open.
+    let changed_paths: BTreeSet<_> = qnx_changes.iter().map(|qnx| &qnx.endpoint).collect();
+    for endpoint in changed_paths {
+        check_deadline!();
+        coverage.complete &= coverage_complete(&coverage, Some(endpoint), &head_index);
+    }
     for qnx in qnx_changes {
         check_deadline!();
         let change = crate::federation::contracts::diff::Change {

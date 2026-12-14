@@ -159,6 +159,9 @@ pub struct QnxPayloadFact {
 /// order and exact C type are the contract.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QnxStructFact {
+    /// Other names of the struct: its tag and further typedefs.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Preprocessor branches decide the members. All candidates are listed.
     pub conditional: bool,
     pub fields: Vec<QnxStructField>,

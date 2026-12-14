@@ -25,6 +25,10 @@ pub fn scan_workspace_qnx_buildfiles(
         (is_build || is_start_script(path)).then_some(())
     }) {
         let buildfile = repo_path(root, &path);
+        // Meson and NAnt (XML) use the same extension.
+        if buildfile.ends_with("meson.build") || content.trim_start().starts_with('<') {
+            continue;
+        }
         let parsed = if is_start_script(&path) {
             parse_qnx_start_script(&content)
         } else {
@@ -137,6 +141,18 @@ mod tests {
         std::fs::write(&file, "/bin/a = a\n").unwrap();
         assert_eq!(scan(), 1);
         assert_eq!(graph.get_all_nodes().len(), 1);
+    }
+
+    /// Meson and NAnt name their files `.build` too.
+    #[test]
+    fn another_build_systems_file_is_not_an_image() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("meson.build"), "project('a', 'c')\nx = 1\n").unwrap();
+        std::fs::write(dir.path().join("default.build"), "<project>\n</project>\n").unwrap();
+        let graph = GraphDatabase::new(&dir.path().join("graph")).unwrap();
+        let emitted =
+            scan_workspace_qnx_buildfiles(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        assert_eq!(emitted, 0);
     }
 
     #[test]

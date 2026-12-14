@@ -8,6 +8,7 @@
 //! the file. Anything else is unknown.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -231,10 +232,60 @@ struct CallSite<'c, 't> {
     arguments: Vec<Node<'t>>,
     source: &'c [u8],
     shared: &'c BTreeMap<String, Vec<u32>>,
-    handles: &'c BTreeMap<String, u32>,
+    handles: &'c Handles,
     types: &'c BTreeMap<String, String>,
     locals: &'c BTreeSet<String>,
     parameters: &'c [Option<String>],
+}
+
+/// The connections each variable may hold, in source order.
+type Handles = BTreeMap<String, Vec<Connect>>;
+
+struct Connect {
+    line: u32,
+    /// The branch the call is in, and the statement that branch belongs to.
+    branch: Option<(Range<usize>, Range<usize>)>,
+}
+
+/// The lines of the connections that can reach `position`: back to the last one
+/// that every way there passes through.
+fn reaching(connects: &[Connect], position: usize) -> Vec<u32> {
+    let mut lines = Vec::new();
+    for connect in connects.iter().rev() {
+        let certain = match &connect.branch {
+            None => true,
+            Some((branch, _)) if branch.contains(&position) => true,
+            // The other branch of the same statement.
+            Some((_, statement)) if statement.contains(&position) => continue,
+            Some(_) => false,
+        };
+        lines.push(connect.line);
+        if certain {
+            break;
+        }
+    }
+    lines.reverse();
+    lines
+}
+
+/// The innermost part of a function around `node` that may not run.
+fn branch_of(node: Node<'_>) -> Option<(Range<usize>, Range<usize>)> {
+    let mut inner = node;
+    while let Some(outer) = inner.parent() {
+        let is_branch = match outer.kind() {
+            "if_statement" => ["consequence", "alternative"]
+                .iter()
+                .any(|field| outer.child_by_field_name(field) == Some(inner)),
+            "while_statement" | "for_statement" => outer.child_by_field_name("body") == Some(inner),
+            "function_definition" => return None,
+            _ => inner.kind() == "case_statement",
+        };
+        if is_branch {
+            return Some((inner.byte_range(), outer.byte_range()));
+        }
+        inner = outer;
+    }
+    None
 }
 
 impl CallSite<'_, '_> {
@@ -248,7 +299,7 @@ impl CallSite<'_, '_> {
         };
         let name = text(*handle, self.source);
         match self.handles.get(name) {
-            Some(line) => vec![*line],
+            Some(connects) => reaching(connects, handle.start_byte()),
             None if self.locals.contains(name) => Vec::new(),
             None => self.shared.get(name).cloned().unwrap_or_default(),
         }
@@ -373,6 +424,38 @@ fn file_scope_handles(
     handles
 }
 
+/// The names that a function sets, or takes the address of, without declaring
+/// them.
+pub fn assigned_at_file_scope(content: &str) -> BTreeSet<String> {
+    let mut assigned = BTreeSet::new();
+    let Some(tree) = parse(content) else {
+        return assigned;
+    };
+    let source = content.as_bytes();
+    visit(tree.root_node(), &mut |node| {
+        if node.kind() != "function_definition" {
+            return;
+        }
+        let locals = local_names(node, source);
+        visit(node, &mut |node| {
+            let target = match node.kind() {
+                "assignment_expression" => node.child_by_field_name("left"),
+                "pointer_expression" if text(node, source).starts_with('&') => {
+                    node.child_by_field_name("argument")
+                }
+                _ => None,
+            };
+            if let Some(target) = target.filter(|target| target.kind() == "identifier") {
+                let name = text(target, source);
+                if !locals.contains(name) {
+                    assigned.insert(name.to_owned());
+                }
+            }
+        });
+    });
+    assigned
+}
+
 fn is_constant(value: Node<'_>) -> bool {
     match value.kind() {
         "number_literal" | "null" => true,
@@ -445,7 +528,7 @@ fn function_sends<'t>(
     let parameters = parameter_names(function, source);
     // Both maps follow source order, so a reassigned handle or a shadowed
     // buffer takes the meaning it has at the call.
-    let mut handles: BTreeMap<String, u32> = BTreeMap::new();
+    let mut handles: Handles = BTreeMap::new();
     let mut types: BTreeMap<String, String> = BTreeMap::new();
     visit(function, &mut |node| match node.kind() {
         "declaration" | "parameter_declaration" => {
@@ -525,12 +608,27 @@ fn bind_handle(
     value: Option<Node<'_>>,
     target: Option<String>,
     is_connect: &dyn Fn(u32) -> bool,
-    handles: &mut BTreeMap<String, u32>,
+    handles: &mut Handles,
 ) {
     let Some(target) = target else { return };
     match value.map(unwrap_expression) {
         Some(call) if call.kind() == "call_expression" && is_connect(line_of(call)) => {
-            handles.insert(target, line_of(call));
+            let branch = branch_of(call);
+            let connects = handles.entry(target).or_default();
+            match &branch {
+                None => connects.clear(),
+                // What the same branch did before is replaced.
+                Some((now, _)) => connects.retain(|connect| {
+                    connect
+                        .branch
+                        .as_ref()
+                        .is_none_or(|(earlier, _)| !now.contains(&earlier.start))
+                }),
+            }
+            connects.push(Connect {
+                line: line_of(call),
+                branch,
+            });
         }
         _ => {
             handles.remove(&target);
@@ -650,6 +748,34 @@ mod tests {
         assert_eq!(
             sends("void a(void) {\n int c = name_open(\"x\", 0);\n c = other();\n MsgSend(c, 0, 0, 0, 0);\n}\n"),
             [send(4, None, None)]
+        );
+    }
+
+    #[test]
+    fn a_handle_opened_in_one_branch_may_still_be_the_other_connection() {
+        let lines = |body: &str| -> Vec<Vec<u32>> {
+            sends(&format!("void a(int x) {{\n int c;\n{body}\n}}\n"))
+                .into_iter()
+                .map(|send| send.connect_lines)
+                .collect()
+        };
+        assert_eq!(
+            lines("if (x)\n c = name_open(\"a\", 0);\n else\n c = name_open(\"b\", 0);\n MsgSend(c, 0, 0, 0, 0);"),
+            [[4, 6]]
+        );
+        assert_eq!(
+            lines("if (x) {\n c = name_open(\"a\", 0);\n MsgSend(c, 0, 0, 0, 0);\n } else {\n c = name_open(\"b\", 0);\n MsgSend(c, 0, 0, 0, 0);\n }"),
+            [[4], [7]],
+            "inside a branch the connection is the one made there"
+        );
+        assert_eq!(
+            lines("c = name_open(\"a\", 0);\n MsgSend(c, 0, 0, 0, 0);\n c = name_open(\"b\", 0);\n MsgSend(c, 0, 0, 0, 0);"),
+            [[3], [5]],
+            "a second connection in sequence replaces the first"
+        );
+        assert_eq!(
+            lines("if ((c = name_open(\"a\", 0)) == -1)\n return;\n MsgSend(c, 0, 0, 0, 0);"),
+            [[3]]
         );
     }
 

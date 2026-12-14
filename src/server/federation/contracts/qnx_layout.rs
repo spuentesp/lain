@@ -48,7 +48,8 @@ impl QnxLayoutChange {
         }
     }
 
-    /// The first field, in layout order, that is not what it was.
+    /// The first field, in layout order, that is not what it was. Where a field
+    /// went away it is that one, not the next field that took its place.
     pub fn first_difference(&self) -> Option<&QnxStructField> {
         let at = self
             .old
@@ -56,7 +57,13 @@ impl QnxLayoutChange {
             .zip(&self.new)
             .take_while(|(old, new)| old == new)
             .count();
-        self.new.get(at).or_else(|| self.old.get(at))
+        let has = |fields: &[QnxStructField], field: &QnxStructField| {
+            fields.iter().any(|other| other.path == field.path)
+        };
+        match (self.old.get(at), self.new.get(at)) {
+            (Some(old), Some(new)) if has(&self.old, new) && !has(&self.new, old) => Some(old),
+            (old, new) => new.or(old),
+        }
     }
 
     /// Fields only went away: nothing was added, moved or retyped.
@@ -91,16 +98,28 @@ pub fn struct_layout(backend: &dyn GraphBackend, schema: &GlobalId) -> Option<Qn
 }
 
 /// The layout of the struct `schema` named in another snapshot. The header and
-/// the type name identify it: an edit above it moves its line.
-fn same_struct(backend: &dyn GraphBackend, schema: &GlobalId) -> Option<(QnxStructFact, GlobalId)> {
-    let mut found = backend
+/// the type name identify it: an edit above it moves its line. With several
+/// definitions, as under `#ifdef`, it is one that differs from `old`, if any.
+fn same_struct(
+    backend: &dyn GraphBackend,
+    schema: &GlobalId,
+    old: &QnxStructFact,
+) -> Option<(QnxStructFact, GlobalId)> {
+    let mut found: Vec<_> = backend
         .find_nodes_by_name(&schema.name()?)
         .ok()?
         .into_iter()
         .filter_map(|node| GlobalId::parse(&node.id).ok())
         .filter(|id| id.repo_id() == schema.repo_id() && id.path() == schema.path())
-        .filter_map(|id| Some((struct_layout(backend, &id)?, id)));
-    found.next().filter(|_| found.next().is_none())
+        .filter_map(|id| Some((struct_layout(backend, &id)?, id)))
+        .collect();
+    let several = found.len() > 1;
+    let at = found
+        .iter()
+        .position(|(layout, _)| layout.fields != old.fields);
+    let (mut layout, id) = (!found.is_empty()).then(|| found.swap_remove(at.unwrap_or(0)))?;
+    layout.conditional |= several;
+    Some((layout, id))
 }
 
 pub fn layout_changes(base: View<'_>, head: View<'_>) -> Vec<QnxLayoutChange> {
@@ -122,9 +141,11 @@ pub fn layout_changes(base: View<'_>, head: View<'_>) -> Vec<QnxLayoutChange> {
         };
         // The head may no longer say which definition the server uses, because
         // a second header fits. That does not delete the one it used.
-        let known = definition(head, after).or_else(|| same_struct(head.backend, &old_schema));
+        let known =
+            definition(head, after).or_else(|| same_struct(head.backend, &old_schema, &old));
         let (new, schema) = known.unwrap_or_else(|| {
             let gone = QnxStructFact {
+                aliases: Vec::new(),
                 conditional: false,
                 fields: Vec::new(),
             };

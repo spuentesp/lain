@@ -564,13 +564,16 @@ rather than a data change. Extracting the patterns to the
 QNX IPC uses the topic contract with broker `qnx`. `resmgr_attach` and
 `name_attach` register a path and are providers; `name_open`, `open` and the
 `MsgSend` family are consumers. `open` counts only in a file that includes
-`sys/neutrino.h` or sends messages. A repository that only opens a path is not its provider.
+`sys/neutrino.h` or sends messages, and for a path outside `/dev` only when a
+message is sent on it: otherwise it may be a file. A repository that only opens a path is not its provider.
 
 A connection and a send are separate sites, and only a send carries a payload
 type. A send is tied to a connection made in the same function, or to a
 file-scope variable that only connect calls in that file set. When a function
 sends a `void *` parameter, its callers in the same file are the typed sends.
-Paths built at run time, and sends on a handle from elsewhere, are listed as unresolved, and
+Paths built at run time or from several parts (`"/dev/" NAME`), a macro with a
+different value per `#ifdef` branch, a handle that can hold connections to
+different paths, and sends on a handle from elsewhere are listed as unresolved, and
 so are relative paths (`RelativePath`) and paths on another Qnet node
 (`/net/<node>/..`, `RemoteNode`).
 
@@ -598,8 +601,18 @@ exact C types, including array sizes, and adds a `qnx` object to the change:
   provider's new definition. It is `NeedsInvestigation` when `conditional` is
   true, because preprocessor branches decide the real layout.
 
+An array size or a scalar typedef defined in the same header is compared by what
+it stands for, so `#define LEN 16` becoming `32` is a layout change. The diff's
+`coverage.complete` is false while an unresolved call may go to a changed path.
+
 **Limits.**
 
+- Only C is read. C++ sources (`.cc`, `.cpp`, `.cxx`) are not scanned for
+  servers, clients or sends.
+- A server whose path is only known at run time is not in the map. It is counted
+  in `get_coverage` with the other producers that have no name.
+- When two repositories register the same path, a client is listed under both:
+  which one runs is not in the source.
 - Structs are read from a repository's headers when its code includes a QNX
   IPC header, or when it has no C or C++ sources (a shared header repository).
 - A Qnet path is listed as written, not bound to the same path on this node.

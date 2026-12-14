@@ -449,6 +449,163 @@ async fn changes_that_keep_field_names_are_still_layout_changes() {
     }
 }
 
+/// Rewrite the shared header of the message contracts.
+fn edit_header(dir: &Path, from: &str, to: &str) {
+    let header = dir.join("include/sensor_msg.h");
+    let text = std::fs::read_to_string(&header).unwrap();
+    assert!(text.contains(from));
+    std::fs::write(&header, text.replace(from, to)).unwrap();
+}
+
+#[tokio::test]
+async fn a_removed_field_is_the_one_the_change_names() {
+    let fed = Federation::new().await;
+    let head = fed
+        .head("msg-contracts", "no-subtype", |dir| {
+            edit_header(dir, "        uint16_t subtype;\n", "")
+        })
+        .await;
+    let changes = fed.diff(&head).await;
+    assert_eq!(changes.len(), 2, "{changes:#?}");
+    for change in &changes {
+        assert_eq!(change["kind"], json!("FieldRemoved"), "{change:#}");
+        assert_eq!(change["field"], json!("hdr.subtype"), "{change:#}");
+        assert_eq!(change["from"], json!("uint16_t"), "{change:#}");
+        assert_eq!(change["to"], json!(""), "{change:#}");
+    }
+}
+
+/// Two definitions under `#ifdef` do not delete the struct: which one applies
+/// depends on the build.
+#[tokio::test]
+async fn a_second_ifdef_variant_is_a_conditional_change() {
+    let fed = Federation::new().await;
+    let head = fed
+        .head("msg-contracts", "variant", |dir| {
+            edit_header(
+                dir,
+                "typedef struct sensor_msg {",
+                "#ifdef WIDE\ntypedef struct sensor_msg {\n    uint64_t wide;\n} sensor_msg_t;\n#else\ntypedef struct sensor_msg {",
+            );
+            edit_header(dir, "} sensor_msg_t;\n\n#endif", "} sensor_msg_t;\n#endif\n\n#endif");
+        })
+        .await;
+    let changes = fed.diff(&head).await;
+    assert!(!changes.is_empty());
+    for change in &changes {
+        assert_eq!(change["qnx"]["fields_new"], json!(["wide"]), "{change:#}");
+        assert_eq!(change["qnx"]["conditional"], json!(true), "{change:#}");
+        assert_eq!(change["class"], json!("NeedsInvestigation"), "{change:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_may_name_the_struct_by_its_tag() {
+    let fed = Federation::new().await;
+    let head = fed
+        .head("brake-client", "tag", |dir| {
+            let source = dir.join("src/main.c");
+            let text = std::fs::read_to_string(&source).unwrap();
+            std::fs::write(
+                &source,
+                text.replace("sensor_msg_t msg", "struct sensor_msg msg"),
+            )
+            .unwrap();
+        })
+        .await;
+    let map = fed.map(&head).await;
+    assert!(
+        clients(hub(&map, "/dev/sensor")).contains(&client(
+            "brake-client",
+            line_of("brake-client", "MsgSend(fd"),
+            "send",
+            "shared"
+        )),
+        "{map:#}"
+    );
+}
+
+#[tokio::test]
+async fn the_filters_of_the_map_apply_to_the_unresolved_sites() {
+    let fed = Federation::new().await;
+    let unresolved = async |filter: Value| {
+        let status = HandlerStatus::for_test();
+        let ctx = harness::snapshot_ctx(&fed.manager, &status);
+        let mut args = filter;
+        args["snapshot"] = json!(fed.base);
+        let out = get_qnx_ipc_map_handle(&ctx, args).await.unwrap();
+        let reasons: Vec<_> = out.structured["data"]["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["reason"].as_str().unwrap().to_owned())
+            .collect();
+        reasons
+    };
+    assert_eq!(
+        unresolved(json!({"repo": "telemetry-client"})).await,
+        ["DynamicTopic"]
+    );
+    let mut other = unresolved(json!({"path_prefix": "/dev/other"})).await;
+    other.sort();
+    assert_eq!(
+        other,
+        ["DynamicTopic", "DynamicTopic", "RelativePath", "RemoteNode"],
+        "a path that is known and is another one is left out"
+    );
+}
+
+/// Every project calls its buildfile much the same.
+#[tokio::test]
+async fn an_image_lists_the_entries_of_its_own_repository() {
+    let fixture = tempfile::tempdir().unwrap();
+    copy_tree(&fixture_dir(), fixture.path());
+    let image = |repo: &str, text: &str| {
+        std::fs::write(fixture.path().join(repo).join("image.build"), text).unwrap();
+    };
+    image(
+        "brake-client",
+        "[+script] startup = {\n waitfor /dev/sensor\n}\nbrake-client\n",
+    );
+    image("telemetry-client", "telemetry-client\n");
+    let fed = Federation::of(fixture.path(), &REPOS).await;
+    let map = fed.map(&fed.base).await;
+    let targets: Vec<_> = hub(&map, "/dev/sensor")["image"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["target"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, ["brake-client"], "{map:#}");
+}
+
+/// An unresolved call may go to the path that changed, so nothing says that
+/// every client was found.
+#[tokio::test]
+async fn a_layout_change_with_unresolved_calls_is_not_complete() {
+    let fed = Federation::new().await;
+    let head = fed
+        .head("msg-contracts", "flags", |dir| {
+            edit_header(
+                dir,
+                "    uint32_t value;",
+                "    uint32_t flags;\n    uint32_t value;",
+            )
+        })
+        .await;
+    let status = HandlerStatus::for_test();
+    let ctx = harness::snapshot_ctx(&fed.manager, &status);
+    let out = diff_contracts_handle(&ctx, json!({"base": fed.base, "head": head, "cap": 100}))
+        .await
+        .unwrap();
+    assert_eq!(
+        out.structured["data"]["coverage"]["complete"],
+        json!(false),
+        "{:#}",
+        out.structured["data"]["coverage"]
+    );
+}
+
 /// Only text that is not layout changed, so there is nothing to report.
 #[tokio::test]
 async fn a_comment_in_the_header_is_not_a_layout_change() {

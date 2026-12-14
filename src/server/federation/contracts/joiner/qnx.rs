@@ -52,11 +52,11 @@ impl<'a> QnxStructs<'a> {
             };
             for fact in &node.contract {
                 match fact {
-                    ContractFact::QnxStruct(_) if node.node_type == NodeType::Schema => {
-                        out.by_name
-                            .entry(node.name.as_str())
-                            .or_default()
-                            .push((service, node));
+                    ContractFact::QnxStruct(layout) if node.node_type == NodeType::Schema => {
+                        let aliases = layout.aliases.iter().map(String::as_str);
+                        for name in std::iter::once(node.name.as_str()).chain(aliases) {
+                            out.by_name.entry(name).or_default().push((service, node));
+                        }
                     }
                     ContractFact::QnxServer(server) => {
                         if let Some((endpoint, _)) =

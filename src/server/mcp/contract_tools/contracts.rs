@@ -187,12 +187,12 @@ async fn run_get_qnx_ipc_map(
             .qnx_waitfors
             .iter()
             .filter(|(_, wait)| wait.path == *name)
-            .map(|(_, wait)| wait.buildfile.as_str())
+            .map(|(id, wait)| (id.repo_id(), wait.buildfile.as_str()))
             .collect();
         let image = index
             .qnx_image_entries
             .iter()
-            .filter(|(_, entry)| image_buildfiles.contains(entry.buildfile.as_str()))
+            .filter(|(id, entry)| image_buildfiles.contains(&(id.repo_id(), entry.buildfile.as_str())))
             .map(|(id, entry)| json!({"target": entry.target, "buildfile": entry.buildfile, "line": entry.line, "site": id.to_string()}))
             .collect::<Vec<_>>();
         hubs.push(json!({
@@ -207,10 +207,16 @@ async fn run_get_qnx_ipc_map(
     }
     hubs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let mut qnx_consumers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // A site whose path is known, and is not below the prefix, is another one.
+    let elsewhere = |name: &str| {
+        prefix.is_some_and(|prefix| {
+            name.starts_with('/') && !name.starts_with("/net/") && !name.starts_with(prefix)
+        })
+    };
     graph
         .visit_nodes(&mut |node| {
             let qnx = node.contract.iter().any(
-                |fact| matches!(fact, ContractFact::TopicConsumer(topic) if topic.broker == "qnx"),
+                |fact| matches!(fact, ContractFact::TopicConsumer(topic) if topic.broker == "qnx" && !elsewhere(&topic.name)),
             );
             if qnx {
                 qnx_consumers.insert(node.id.clone());
@@ -231,6 +237,7 @@ async fn run_get_qnx_ipc_map(
         .flatten()
         .filter(|consumer| {
             qnx_consumers.contains(consumer.call_id.as_str())
+                && repo_filter.is_none_or(|repo| consumer.call_id.repo_id() == repo)
                 && matches!(
                     consumer.target.as_ref(),
                     Some(ConsumerTarget::Unresolved { .. })
@@ -2145,6 +2152,43 @@ mod tests {
         assert_eq!(direction_label(Direction::Request), "request");
         assert_eq!(direction_label(Direction::Response), "response");
         assert_eq!(direction_label(Direction::Payload), "payload");
+    }
+
+    #[test]
+    fn the_output_schemas_allow_every_reason() {
+        use crate::federation::contracts::model::UnresolvedReason::*;
+        let labels = [
+            NoRouteInService,
+            NoMatch,
+            Unnormalized,
+            WrapperUnconfigured,
+            EnvUnmapped,
+            EnvAmbiguous,
+            RpcStubUnknown,
+            GraphqlNoOp,
+            DynamicUrl,
+            BaseUnknown,
+            DynamicTopic,
+            ExternalRef,
+            DynamicSql,
+            OrmDynamicQuery,
+            ExternalSchemaRef,
+            FrontendValueUnclassified,
+            NotACall,
+            RelativePath,
+            RemoteNode,
+        ]
+        .map(unresolved_reason_label);
+        for schema in [
+            include_str!("schemas/list_unresolved.out.json"),
+            include_str!("schemas/get_service.out.json"),
+        ] {
+            let start = schema.find("\"no_route_in_service\"").unwrap();
+            let allowed = &schema[start..start + schema[start..].find(']').unwrap()];
+            for label in labels {
+                assert!(allowed.contains(&format!("\"{label}\"")), "{label}");
+            }
+        }
     }
 
     #[test]

@@ -349,6 +349,12 @@ pub fn scan_workspace_event_with_report(
             })
             .or_insert_with(|| site.path.clone());
     }
+    // A QNX path belongs to its server, not to a client that sorts first.
+    for (id, server) in &qnx_servers {
+        if let Some(path) = server.sites.iter().map(|site| &site.path).min() {
+            hub_paths.insert(id.clone(), path.clone());
+        }
+    }
     for n in &mut all_nodes {
         if n.node_type == NodeType::Topic {
             if let Some(p) = hub_paths.get(&n.id) {
@@ -636,15 +642,24 @@ fn collect_same_file_constants(
     env: &ScalarBindingIndex,
 ) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
+    // C macros by name. `None` is a value that is not one string literal, or
+    // that depends on the branch of an `#ifdef`.
+    let mut macros: BTreeMap<String, Option<String>> = BTreeMap::new();
     for line in content.lines() {
         let trimmed = line.trim_start();
         if ext == "c" || ext == "h" {
             if let Some(definition) = trimmed.strip_prefix("#define ") {
-                let mut parts = definition.splitn(2, char::is_whitespace);
+                let mut parts = definition.trim_start().splitn(2, char::is_whitespace);
                 if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-                    if let Some(value) = extract_string_literal(value.trim()) {
-                        out.insert(name.to_owned(), value);
-                    }
+                    let value = whole_literal(value);
+                    macros
+                        .entry(name.to_owned())
+                        .and_modify(|known| {
+                            if *known != value {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(value);
                 }
             }
             if trimmed.starts_with("static const char") {
@@ -655,7 +670,7 @@ fn collect_same_file_constants(
                         .unwrap_or("")
                         .trim_start_matches('*');
                     let name = name.split('[').next().unwrap_or(name);
-                    if let Some(value) = extract_string_literal(rhs.trim().trim_end_matches(';')) {
+                    if let Some(value) = whole_literal(rhs) {
                         if !name.is_empty() {
                             out.insert(name.to_owned(), value);
                         }
@@ -686,7 +701,37 @@ fn collect_same_file_constants(
         };
         out.insert(name, value);
     }
+    out.extend(
+        macros
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
     out
+}
+
+/// The string `value` spells when one literal is all there is: `"/dev/" NAME`
+/// is another path than `/dev/`.
+fn whole_literal(value: &str) -> Option<String> {
+    let literal = extract_string_literal(value.trim())?;
+    let (_, rest) = value.split_once(&format!("\"{literal}\""))?;
+    let rest = rest.trim_start();
+    (rest.is_empty() || rest.starts_with([';', '/'])).then_some(literal)
+}
+
+/// Whether the path `m` read is a whole argument of `call`. The pattern stops
+/// at the first literal or name of `"/dev/" NAME` and `paths[i]`.
+fn is_whole_argument(m: &util::IdiomMatch, call: &str) -> bool {
+    let quoted = m.literal.as_ref().map(|literal| format!("\"{literal}\""));
+    let Some(spelled) = quoted.as_deref().or(m.identifier.as_deref()) else {
+        return false;
+    };
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    call.match_indices(spelled).any(|(at, _)| {
+        !(quoted.is_none() && call[..at].ends_with(in_word))
+            && call[at + spelled.len()..]
+                .trim_start()
+                .starts_with([',', ')'])
+    })
 }
 
 /// Every C header of the repository, by graph path.
@@ -1019,6 +1064,16 @@ fn detect_sites(
     let c_source = is_c.then(|| qnx_c::without_comments(content));
     let content = c_source.as_deref().unwrap_or(content);
     let lines: Vec<&str> = content.lines().collect();
+    // File-scope path variables that the code can set to another path.
+    let replaced = is_c.then(|| qnx_c::assigned_at_file_scope(content));
+    let is_replaced = |m: &util::IdiomMatch| {
+        m.identifier
+            .as_ref()
+            .zip(replaced.as_ref())
+            .is_some_and(|(name, replaced)| replaced.contains(name))
+    };
+    // Connects to a path outside `/dev`, which is a file unless it gets messages.
+    let mut maybe_files: BTreeSet<u32> = BTreeSet::new();
     for (idx, raw) in lines.iter().enumerate() {
         let line_num = idx as u32 + 1;
         let call = is_c.then(|| qnx_c::call_text(&lines, idx));
@@ -1038,10 +1093,11 @@ fn detect_sites(
             let mut resolved = resolve_idiom_capture(&m, constants);
             // A server usually keeps its path in a variable that an option can
             // replace. The path it starts with is its documented default.
-            let mut default_path = false;
-            if let (None, Some("qnx"), Some(name)) =
-                (&resolved, m.broker.as_deref(), m.identifier.as_deref())
-            {
+            let is_qnx = m.broker.as_deref() == Some("qnx");
+            let mut default_path = is_qnx && resolved.is_some() && is_replaced(&m);
+            if is_qnx && !is_whole_argument(&m, line) {
+                resolved = None;
+            } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
                 if let Some((path, can_change)) = qnx_c::local_string(content, name, line_num) {
                     resolved = Some(path);
                     default_path = can_change;
@@ -1092,9 +1148,10 @@ fn detect_sites(
             let mut resolved = resolve_idiom_capture(&m, constants);
             // Unlike a server's default, a path the client may replace before
             // it connects is not known.
-            if let (None, Some("qnx"), Some(name)) =
-                (&resolved, m.broker.as_deref(), m.identifier.as_deref())
-            {
+            let is_qnx = m.broker.as_deref() == Some("qnx");
+            if is_qnx && (!is_whole_argument(&m, line) || is_replaced(&m)) {
+                resolved = None;
+            } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
                 resolved = qnx_c::local_string(content, name, line_num)
                     .and_then(|(path, can_change)| (!can_change).then_some(path));
             }
@@ -1103,7 +1160,7 @@ fn detect_sites(
                     .as_deref()
                     .is_some_and(|path| !is_namespace_path(path))
             {
-                continue;
+                maybe_files.insert(line_num);
             }
             match resolved {
                 Some(value) => out.push(DetectedSite {
@@ -1155,29 +1212,48 @@ fn detect_sites(
         }
     }
     if is_c {
-        append_qnx_send_sites(content, &consumers, &mut out);
+        let sent_on = append_qnx_send_sites(content, &consumers, &mut out);
+        out.retain(|site| {
+            site.qnx != Some(QnxSite::Connect)
+                || !maybe_files.contains(&site.line)
+                || sent_on.contains(&site.line)
+                || site.topic.as_deref().is_none_or(is_namespace_path)
+        });
     }
     out
 }
 
 /// Add the `MsgSend*` sites. A send belongs to the path of the connection
-/// `qnx_c` ties it to; any other send has an unknown path.
+/// `qnx_c` ties it to; any other send has an unknown path. Returns the lines of
+/// the connections that messages are sent on.
 fn append_qnx_send_sites(
     content: &str,
     consumers: &[util::CompiledIdiom],
     sites: &mut Vec<DetectedSite>,
-) {
-    let paths: BTreeMap<u32, Option<String>> = sites
+) -> BTreeSet<u32> {
+    let mut sent_on = BTreeSet::new();
+    // Two connections on one line cannot be told apart by it.
+    let mut paths: BTreeMap<u32, Option<String>> = BTreeMap::new();
+    for site in sites
         .iter()
         .filter(|site| site.qnx == Some(QnxSite::Connect))
-        .map(|site| (site.line, site.topic.clone()))
-        .collect();
+    {
+        paths
+            .entry(site.line)
+            .and_modify(|path| {
+                if *path != site.topic {
+                    *path = None;
+                }
+            })
+            .or_insert_with(|| site.topic.clone());
+    }
     let is_send = |name: &str| {
         util::walk_idioms(consumers, &format!("{name}(_"), 0)
             .iter()
             .any(|m| m.framework_id == QNX_SEND_IDIOM)
     };
     for call in qnx_c::send_calls(content, &is_send, &|line| paths.contains_key(&line)) {
+        sent_on.extend(call.connect_lines.iter().copied());
         let mut connected = call.connect_lines.iter().map(|line| &paths[line]);
         let path = connected.next().cloned().flatten();
         let one_path = connected.all(|other| *other == path);
@@ -1192,6 +1268,7 @@ fn append_qnx_send_sites(
             owner_name: None,
         });
     }
+    sent_on
 }
 
 /// The idiom matches that start before `end`, each with the text from the
@@ -2161,6 +2238,141 @@ mod tests {
                         && kind == &crate::federation::contracts::model::TopicConsumerKind::QnxSend
             ))
         }));
+    }
+
+    /// Every QNX client site of `source`, as `line kind path` (`?` when the
+    /// path is unknown), and every server path, with `*` for a default.
+    fn qnx_sites(source: &str) -> (Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.c"),
+            format!("#include <sys/neutrino.h>\n{source}"),
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let (mut clients, mut servers) = (Vec::new(), Vec::new());
+        for node in graph.get_all_nodes() {
+            for fact in &node.contract {
+                match fact {
+                    ContractFact::TopicConsumer(c) => {
+                        let dynamic =
+                            c.name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL;
+                        let path = if dynamic { "?" } else { c.name.as_str() };
+                        let line = node.line_start.unwrap_or_default();
+                        clients.push(format!("{line} {:?} {path}", c.kind));
+                    }
+                    ContractFact::QnxServer(s) => servers.extend(s.sites.iter().map(|site| {
+                        let star = if site.default_path { "*" } else { "" };
+                        format!("{}{star}", node.name.trim_start_matches("qnx/"))
+                    })),
+                    _ => {}
+                }
+            }
+        }
+        clients.sort();
+        servers.sort();
+        (clients, servers)
+    }
+
+    #[test]
+    fn a_path_glued_from_parts_is_not_its_first_part() {
+        let (clients, servers) = qnx_sites(
+            "#define NAME \"gpio\"\n#define PATH \"/dev/\" NAME\nvoid f(void) {\n open(\"/dev/\" NAME, 0);\n open(PATH, 0);\n open(\"/dev/a\" \"b\", 0);\n resmgr_attach(d, 0, \"/dev/\" NAME, 0, 0, 0, 0, 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["5 QnxConnect ?", "6 QnxConnect ?", "7 QnxConnect ?"]
+        );
+        assert!(servers.is_empty(), "{servers:?}");
+    }
+
+    #[test]
+    fn a_file_scope_path_the_code_can_replace_is_only_a_default() {
+        let file = |other: &str| {
+            qnx_sites(&format!(
+                "static const char *path = \"/dev/a\";\nvoid f(void) {{\n open(path, 0);\n resmgr_attach(d, 0, path, 0, 0, 0, 0, 0);\n}}\n{other}\n"
+            ))
+        };
+        let known = (
+            vec!["4 QnxConnect /dev/a".to_owned()],
+            vec!["/dev/a".to_owned()],
+        );
+        assert_eq!(file(""), known);
+        assert_eq!(
+            file("void g(void) { const char *path; path = other(); }"),
+            known,
+            "a local variable of the same name is another one"
+        );
+        assert_eq!(
+            file("void g(char *o) { path = o; }"),
+            (
+                vec!["4 QnxConnect ?".to_owned()],
+                vec!["/dev/a*".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_macro_with_two_values_names_no_path() {
+        let source = |second: &str| {
+            qnx_sites(&format!(
+                "#ifdef X\n#define P \"/dev/a\"\n#else\n#define P \"{second}\"\n#endif\nvoid f(void) {{ open(P, 0); }}\n"
+            ))
+            .0
+        };
+        assert_eq!(source("/dev/b"), ["7 QnxConnect ?"]);
+        assert_eq!(source("/dev/a"), ["7 QnxConnect /dev/a"]);
+    }
+
+    #[test]
+    fn two_connections_on_one_line_leave_a_send_unknown() {
+        let (clients, _) = qnx_sites(
+            "void f(void) {\n int a = open(\"/dev/a\", 0), b = open(\"/dev/b\", 0);\n MsgSend(a, 0, 0, 0, 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["3 QnxConnect /dev/a", "3 QnxConnect /dev/b", "4 QnxSend ?"]
+        );
+    }
+
+    /// Outside `/dev` a path may be a file. A message sent to it says it is not.
+    #[test]
+    fn a_path_outside_dev_counts_when_messages_are_sent_to_it() {
+        let (clients, _) = qnx_sites(
+            "void f(void) {\n int a = open(\"/vehicle/speed\", 0);\n MsgSend(a, 0, 0, 0, 0);\n int b = open(\"/etc/conf\", 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["3 QnxConnect /vehicle/speed", "4 QnxSend /vehicle/speed"]
+        );
+    }
+
+    #[test]
+    fn a_hub_sits_where_its_server_is() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (
+                "client/a.c",
+                "#include <sys/neutrino.h>\nvoid f(void) { open(\"/dev/a\", 0); }\n",
+            ),
+            (
+                "server/b.c",
+                "void f(void) { resmgr_attach(d, 0, \"/dev/a\", 0, 0, 0, 0, 0); }\n",
+            ),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let hub = graph
+            .get_all_nodes()
+            .into_iter()
+            .find(|node| node.node_type == NodeType::Topic)
+            .unwrap();
+        assert_eq!(hub.path, "server/b.c");
     }
 
     fn gate_fixture(ext: &str) -> (Lang, TopicIdioms, IdiomGates) {
