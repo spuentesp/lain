@@ -21,7 +21,8 @@ memory work (#439).
 ## Evidence
 
 Run on 2026-12-15 on the tree committed as #439. The release branch adds
-only version metadata, the changelog heading and this file.
+only version metadata, the changelog heading, the `demo.sh` check below and
+this file.
 
 | Check | Result |
 |---|---|
@@ -31,9 +32,12 @@ only version metadata, the changelog heading and this file.
 | Acceptance suite (`scripts/acceptance/run.py`) | 37/37 claims hold |
 | Parallax suite against this build | 2,499 passed |
 | Graphs before and after #439 (rpi-gpio, Saleor, NuttX) | 0 differing nodes or edges |
+| `scripts/demo.sh --quick` (from this branch) | all checks pass locally, 2 skipped (no model) |
 | `scripts/check-release-version.py --tag v0.17.0` | OK |
 
-`demo.sh` runs in the full CI of the release PR.
+`demo.sh` first failed in this PR: its tool list did not include
+`get_qnx_ipc_map`, and the job is skipped on PRs to `dev`. It now checks the
+tool against a two-repository QNX fixture.
 
 Peak memory under a 4 GB cap with no swap: NuttX 2,274 to 1,733 MB, Saleor
 1,086 to 786 MB, rpi-gpio 94 to 101 MB. The repository that was killed above
