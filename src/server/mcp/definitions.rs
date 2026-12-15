@@ -222,6 +222,14 @@ pub const CONTRACT_TOOL_DEFS: &[ToolDef] = &[
         output_schema: Some(include_str!("contract_tools/schemas/list_contracts.out.json")),
     },
     ToolDef {
+        name: "get_qnx_ipc_map",
+        description: "QNX message passing: use this before changing a QNX message struct or path. For each /dev path: the server, every client send site, the struct each one sends with its fields in order, and which repos keep their own copy of the struct (a rebuild does not fix those). Also mkifs image entries, waitfor dependencies and unresolved calls.",
+        required_args: &["snapshot"],
+        optional_args: &["repo", "path_prefix", "include_system"],
+        input_schema: Some(include_str!("contract_tools/schemas/get_qnx_ipc_map.in.json")),
+        output_schema: Some(include_str!("contract_tools/schemas/get_qnx_ipc_map.out.json")),
+    },
+    ToolDef {
         name: "get_contract",
         description: "Providers, schema fields, and bound consumers for one endpoint (§12).",
         required_args: &["snapshot", "key"],

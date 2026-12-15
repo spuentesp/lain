@@ -77,6 +77,7 @@ mod confirmed;
 mod consumer_http;
 mod consumer_protocol;
 pub(super) mod endpoints;
+pub(crate) mod qnx;
 
 pub use consumer_http::resolve_consumer_to_service;
 pub use consumer_protocol::{
@@ -261,6 +262,7 @@ impl ContractJoiner {
 
         // Step 2 — build endpoints (§7.2).
         let endpoint_table = endpoints::build_endpoints(nodes, &assignments, config);
+        let qnx_structs = qnx::QnxStructs::collect(nodes, &assignments, config);
 
         // Step 3 — filter wrapper candidates (§7.3 rule 1).
         let http_clients = compile_http_clients(config);
@@ -295,7 +297,7 @@ impl ContractJoiner {
             let mut dispatched = false;
             for dispatcher in &dispatch_chain {
                 if dispatcher.matches(fact) {
-                    let resolution = dispatcher.dispatch(
+                    let mut resolution = dispatcher.dispatch(
                         &call_id,
                         &own_service,
                         fact,
@@ -304,6 +306,25 @@ impl ContractJoiner {
                         &mut unresolved_env_vars,
                         &mut binds,
                     );
+                    if let (
+                        ContractFact::TopicConsumer(topic),
+                        Some(ConsumerTarget::Unresolved {
+                            reason: UnresolvedReason::NoMatch,
+                            ..
+                        }),
+                    ) = (fact, &resolution.target)
+                    {
+                        if topic.broker == "qnx" {
+                            let below = qnx_structs.bind_below_directory(
+                                &call_id,
+                                &own_service,
+                                &topic.name,
+                                &endpoint_table,
+                                &mut binds,
+                            );
+                            resolution = below.unwrap_or(resolution);
+                        }
+                    }
                     // `coverage.unnormalized` (§9.7) covers every
                     // protocol layer whose consumer was rejected by a
                     // gap reason (HTTP rule 5 + topic `DynamicTopic`
@@ -313,7 +334,10 @@ impl ContractJoiner {
                     if matches!(
                         resolution.target,
                         Some(ConsumerTarget::Unresolved {
-                            reason: UnresolvedReason::Unnormalized | UnresolvedReason::DynamicTopic,
+                            reason: UnresolvedReason::Unnormalized
+                                | UnresolvedReason::DynamicTopic
+                                | UnresolvedReason::RelativePath
+                                | UnresolvedReason::RemoteNode,
                             ..
                         })
                     ) {
@@ -457,7 +481,10 @@ impl ContractJoiner {
             if matches!(
                 resolution.target,
                 Some(ConsumerTarget::Unresolved {
-                    reason: UnresolvedReason::Unnormalized | UnresolvedReason::DynamicTopic,
+                    reason: UnresolvedReason::Unnormalized
+                        | UnresolvedReason::DynamicTopic
+                        | UnresolvedReason::RelativePath
+                        | UnresolvedReason::RemoteNode,
                     ..
                 })
             ) {
@@ -529,7 +556,8 @@ impl ContractJoiner {
             .filter(|e| e.edge_type == crate::schema::EdgeType::ReadsFrom)
             .cloned()
             .collect();
-        let schemas: EndpointSchemas = collect_endpoint_schemas(nodes, edges, &assignments, config);
+        let schemas: EndpointSchemas =
+            collect_endpoint_schemas(nodes, edges, &assignments, config, &qnx_structs);
         let (field_refs, _schemaless, _unknown, field_binds) =
             resolve_field_refs(&field_ref_nodes_owned, &reads_from_edges, &binds, &schemas);
         binds.extend(field_binds);
@@ -693,6 +721,9 @@ impl ContractJoiner {
             );
         }
 
+        let qnx_payloads = qnx_structs.associate(nodes, &assignments, &consumers);
+        let (qnx_image_entries, qnx_waitfors) = collect_qnx_image_facts(nodes);
+
         let index = ContractIndex {
             services,
             endpoints,
@@ -702,6 +733,9 @@ impl ContractJoiner {
             external,
             unnormalized,
             rust_rpcs: BTreeMap::new(),
+            qnx_payloads,
+            qnx_image_entries,
+            qnx_waitfors,
         };
         JoinOutput {
             binds,
@@ -710,6 +744,35 @@ impl ContractJoiner {
             ambiguous_env_vars,
         }
     }
+}
+
+fn collect_qnx_image_facts(
+    nodes: &[GraphNode],
+) -> (
+    Vec<(
+        GlobalId,
+        crate::federation::contracts::model::QnxImageEntryFact,
+    )>,
+    Vec<(
+        GlobalId,
+        crate::federation::contracts::model::QnxWaitForFact,
+    )>,
+) {
+    let mut entries = Vec::new();
+    let mut waits = Vec::new();
+    for node in nodes {
+        let Ok(id) = GlobalId::parse(&node.id) else {
+            continue;
+        };
+        for fact in &node.contract {
+            match fact {
+                ContractFact::QnxImageEntry(entry) => entries.push((id.clone(), entry.clone())),
+                ContractFact::QnxWaitFor(wait) => waits.push((id.clone(), wait.clone())),
+                _ => {}
+            }
+        }
+    }
+    (entries, waits)
 }
 
 // ─── helpers ───────────────────────────────────────────────────────────

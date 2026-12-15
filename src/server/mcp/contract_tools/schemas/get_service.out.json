@@ -295,7 +295,22 @@
             "no_route_in_service",
             "no_match",
             "dynamic_target",
-            "not_a_call"
+            "wrapper_unconfigured",
+            "env_unmapped",
+            "env_ambiguous",
+            "rpc_stub_unknown",
+            "graphql_no_op",
+            "dynamic_url",
+            "base_unknown",
+            "dynamic_topic",
+            "external_ref",
+            "dynamic_sql",
+            "orm_dynamic_query",
+            "external_schema_ref",
+            "frontend_value_unclassified",
+            "not_a_call",
+            "relative_path",
+            "remote_node"
           ]
         },
         "target_service": {

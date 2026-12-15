@@ -28,6 +28,19 @@
             "type": "string",
             "enum": ["Compatible", "Breaking", "BreakingIfRead", "BreakingIfSent", "NeedsReview"]
           },
+          "class": { "type": "string", "enum": ["Verified", "NeedsInvestigation", "NoKnownImpact"] },
+          "qnx": {
+            "type": "object",
+            "properties": {
+              "change": { "type": "string", "enum": ["LayoutChanged", "DefinitionMismatch"] },
+              "struct": { "type": "string" },
+              "header": { "type": "string" },
+              "fields_old": { "type": "array", "items": { "type": "string" } },
+              "fields_new": { "type": "array", "items": { "type": "string" } },
+              "conditional": { "type": "boolean" },
+              "sites": { "type": "array", "items": { "type": "object" } }
+            }
+          },
           "impact": {
             "type": "object",
             "properties": {

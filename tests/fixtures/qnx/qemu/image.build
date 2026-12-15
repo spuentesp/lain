@@ -1,0 +1,59 @@
+# The smallest QNX 8.0 image that runs the fixture: kernel, serial console, our programs.
+[image=0x1400000]
+[virtual=x86_64,multiboot] .bootstrap = {
+    startup-x86 -D8250 -v
+    PATH=/proc/boot LD_LIBRARY_PATH=/proc/boot procnto-smp-instr
+}
+[+script] .script = {
+    procmgr_symlink /proc/boot/ldqnx-64.so.2 /usr/lib/ldqnx-64.so.2
+    procmgr_symlink /proc/boot/ksh /bin/sh
+    slogger2
+    pipe
+    devc-ser8250 -e -b115200
+    waitfor /dev/ser1
+    reopen /dev/ser1
+    SYSNAME=nto
+    PATH=/proc/boot
+    LD_LIBRARY_PATH=/proc/boot
+    ksh /proc/boot/check.sh
+}
+[perms=0555] check.sh = {
+echo "=== before"
+ls /dev/sensor /dev/name/local/brake
+sensor-resmgr &
+waitfor /dev/sensor
+waitfor /dev/name/local/brake
+echo "=== namespace"
+ls -d /dev/sensor /dev/name/local/*
+echo "=== clients"
+brake-client
+echo "brake-client exit $?"
+telemetry-client
+echo "telemetry-client exit $?"
+echo "=== pidin"
+pidin -p sensor-resmgr fds
+pidin -p sensor-resmgr ar
+echo "=== done"
+}
+[perms=0555]
+libc.so.6
+ldqnx-64.so.2
+libslog2.so.1
+libgcc_s.so.1
+libsecpol.so.1
+libfsnotify.so.1
+libz.so.2
+libm.so.3
+slogger2
+pipe
+devc-ser8250
+ksh
+pidin
+on
+[type=link] waitfor=on
+toybox
+[type=link] ls=toybox
+[type=link] echo=toybox
+sensor-resmgr
+brake-client
+telemetry-client

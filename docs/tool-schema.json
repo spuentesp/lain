@@ -2294,7 +2294,22 @@
                 "no_route_in_service",
                 "no_match",
                 "dynamic_target",
-                "not_a_call"
+                "wrapper_unconfigured",
+                "env_unmapped",
+                "env_ambiguous",
+                "rpc_stub_unknown",
+                "graphql_no_op",
+                "dynamic_url",
+                "base_unknown",
+                "dynamic_topic",
+                "external_ref",
+                "dynamic_sql",
+                "orm_dynamic_query",
+                "external_schema_ref",
+                "frontend_value_unclassified",
+                "not_a_call",
+                "relative_path",
+                "remote_node"
               ],
               "type": "string"
             },
@@ -3166,6 +3181,67 @@
     }
   },
   {
+    "description": "QNX message passing: use this before changing a QNX message struct or path. For each /dev path: the server, every client send site, the struct each one sends with its fields in order, and which repos keep their own copy of the struct (a rebuild does not fix those). Also mkifs image entries, waitfor dependencies and unresolved calls.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "api_version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "include_system": {
+          "default": false,
+          "type": "boolean"
+        },
+        "path_prefix": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "snapshot": {
+          "description": "live or a prepared snapshot id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot"
+      ],
+      "title": "get_qnx_ipc_map input",
+      "type": "object"
+    },
+    "name": "get_qnx_ipc_map",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "hubs": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "type": "object"
+        },
+        "unresolved": {
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hubs",
+        "unresolved",
+        "scope"
+      ],
+      "title": "get_qnx_ipc_map data",
+      "type": "object"
+    }
+  },
+  {
     "description": "Providers, schema fields, and bound consumers for one endpoint (§12).",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -3929,6 +4005,7 @@
                 "enum": [
                   "no_route_in_service",
                   "no_match",
+                  "dynamic_target",
                   "wrapper_unconfigured",
                   "env_unmapped",
                   "env_ambiguous",
@@ -3941,8 +4018,10 @@
                   "dynamic_sql",
                   "orm_dynamic_query",
                   "external_schema_ref",
-                  "dynamic_target",
-                  "not_a_call"
+                  "frontend_value_unclassified",
+                  "not_a_call",
+                  "relative_path",
+                  "remote_node"
                 ],
                 "type": "string"
               },
@@ -4522,6 +4601,14 @@
               "affected": {
                 "type": "array"
               },
+              "class": {
+                "enum": [
+                  "Verified",
+                  "NeedsInvestigation",
+                  "NoKnownImpact"
+                ],
+                "type": "string"
+              },
               "compat": {
                 "enum": [
                   "Compatible",
@@ -4579,6 +4666,45 @@
               },
               "paths": {
                 "type": "array"
+              },
+              "qnx": {
+                "properties": {
+                  "change": {
+                    "enum": [
+                      "LayoutChanged",
+                      "DefinitionMismatch"
+                    ],
+                    "type": "string"
+                  },
+                  "conditional": {
+                    "type": "boolean"
+                  },
+                  "fields_new": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "fields_old": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "header": {
+                    "type": "string"
+                  },
+                  "sites": {
+                    "items": {
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "struct": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               },
               "side": {
                 "enum": [

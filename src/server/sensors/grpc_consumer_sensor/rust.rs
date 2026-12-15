@@ -358,9 +358,9 @@ pub fn detect_rust_grpc_candidates(
 
 /// Build a transient repository-local delegation table from the supplied source
 /// revision. Explicit operator mappings are kept separate and always win.
-pub fn follow_rust_grpc_wrappers(
+pub fn follow_rust_grpc_wrappers<S: std::ops::Deref<Target = str>>(
     config: &mut RustGrpcConfig,
-    sources: &[(String, String)],
+    sources: &[(String, S)],
 ) -> Result<(), LainError> {
     let config_hash = config.source_config_hash();
     let mut hash = blake3::Hasher::new();
@@ -1370,8 +1370,11 @@ mod review_cache_regressions {
     fn candidate_cache_reuses_content_and_invalidates_edits() {
         let src = "fn review_cache_regression(c: api::orders_client::OrdersClient<Channel>) { c.fetch_review(); }";
         let mut config = RustGrpcConfig::from_sources(None, None).unwrap();
-        follow_rust_grpc_wrappers(&mut config, &[("src/review_cache.rs".into(), src.into())])
-            .unwrap();
+        follow_rust_grpc_wrappers::<String>(
+            &mut config,
+            &[("src/review_cache.rs".into(), src.into())],
+        )
+        .unwrap();
         let first = detect_rust_grpc_candidates(src, "src/review_cache.rs", &config).unwrap();
         assert_eq!(first.len(), 1);
         let before = DETECTION_RUNS.with(|n| n.get());
@@ -1417,7 +1420,7 @@ mod followup_review {
         let path = "src/edited_wrapper.rs";
         let source = "struct Cached { inner: api::orders_client::OrdersClient<Channel> } impl Cached { fn draft(&mut self) { self.inner.get(req); } } fn send(c: Cached) { c.draft(); }";
         let mut config = RustGrpcConfig::from_sources(None, None).unwrap();
-        follow_rust_grpc_wrappers(&mut config, &[(path.into(), source.into())]).unwrap();
+        follow_rust_grpc_wrappers::<String>(&mut config, &[(path.into(), source.into())]).unwrap();
         let edited = source.replace("inner.get(req)", "inner.list(req)");
         let candidates = detect_rust_grpc_candidates(&edited, path, &config).unwrap();
         let call = candidates
@@ -1438,7 +1441,7 @@ mod followup_review {
         let path = "src/edited_inference.rs";
         let source = "struct Cached { inner: api::orders_client::OrdersClient<Channel> } impl Cached { fn draft(&mut self) { self.inner.get(req); } } fn send() { cached.draft(); }";
         let mut config = RustGrpcConfig::from_sources(None, None).unwrap();
-        follow_rust_grpc_wrappers(
+        follow_rust_grpc_wrappers::<String>(
             &mut config,
             &[
                 (path.into(), source.into()),
@@ -1481,7 +1484,7 @@ mod followup_review {
 
     fn candidate_types(src: &str) -> Vec<(String, String)> {
         let mut config = RustGrpcConfig::from_sources(None, None).unwrap();
-        follow_rust_grpc_wrappers(
+        follow_rust_grpc_wrappers::<String>(
             &mut config,
             &[("crates/c/src/grpc_client.rs".into(), src.into())],
         )

@@ -311,7 +311,7 @@ SEMANTIC_ADVERTISED=${TOOL_STATS##* }
 # BASE_TOOL_COUNT is the surface without `semantic_search`. Bumping it is
 # the point of the check: a tool added to the surface without a demo
 # check must break the count here as well as the coverage check below.
-BASE_TOOL_COUNT=96
+BASE_TOOL_COUNT=97
 EXPECTED_TOOL_COUNT=$((BASE_TOOL_COUNT + SEMANTIC_ADVERTISED))
 check "tools/list advertises the full surface" "$EXPECTED_TOOL_COUNT" "$TOOL_COUNT"
 
@@ -767,6 +767,26 @@ pub fn ${r}_only_helper(x: u32) -> u32 { ${r}_inner(x) + 1 }
 fn ${r}_inner(x: u32) -> u32 { x * 2 }
 pub fn ${r}_entry() -> u32 { ${r}_only_helper(3) }
 EOF
+  # A QNX server in alpha and its client in beta, for get_qnx_ipc_map.
+  if [ "$r" = alpha ]; then
+    cat > "$FED_ROOT/$r/src/server.c" <<'EOF'
+#include <sys/dispatch.h>
+int main(void) {
+    name_attach_t *att = name_attach(NULL, "demo_brake", 0);
+    return att == NULL;
+}
+EOF
+  else
+    cat > "$FED_ROOT/$r/src/client.c" <<'EOF'
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+int main(void) {
+    int msg = 7;
+    int coid = name_open("demo_brake", 0);
+    return MsgSend(coid, &msg, sizeof(msg), NULL, 0);
+}
+EOF
+  fi
   (cd "$FED_ROOT/$r" && git init -q && git add -A && git -c user.email=d@l -c user.name=d commit -qm init)
 done
 cat > "$FED_ROOT/repos.yaml" <<EOF
@@ -829,6 +849,11 @@ if [ "$(http_code "http://127.0.0.1:$FED_PORT/health")" = "200" ]; then
     "$(fcall search_org '{"query":"only_helper","limit":20}')"
   check_contains "get_repo_info describes a repo" "alpha" \
     "$(fcall get_repo_info '{"repo_id":"alpha"}')"
+  QNX_MAP=$(fcall get_qnx_ipc_map)
+  check_contains "get_qnx_ipc_map finds the QNX server in alpha" "server.c" "$QNX_MAP"
+  check_contains "get_qnx_ipc_map links beta's client to it" "client.c" \
+    "$(printf '%s' "$QNX_MAP" | python3 -c 'import json,sys
+d=json.load(sys.stdin); print(json.dumps(d.get("data",d)["hubs"]))')"
   # Aggregate health, not a roster: both fixture repos must be `ready`.
   FH=$(fcall get_federation_health)
   check_contains "federation health counts both repos" '"total_repos":2' "$FH"

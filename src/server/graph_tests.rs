@@ -524,9 +524,12 @@ fn open_read_only_rejects_writes() {
     );
     let id = n.id.clone();
     owner.upsert_node(n.clone()).expect("owner insert");
+    let log_size = || std::fs::metadata(path.with_extension("bin.wal")).map_or(0, |m| m.len());
+    assert!(log_size() > 0);
     // Persist so open_read_only below can hydrate from disk.
     let rt = tokio::runtime::Runtime::new().expect("rt");
     rt.block_on(owner.save_to_disk()).expect("save");
+    assert_eq!(log_size(), 0, "the snapshot covers what the log held");
     drop(owner);
 
     let ro = GraphDatabase::open_read_only(&path).expect("open read-only");

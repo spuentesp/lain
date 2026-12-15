@@ -851,6 +851,7 @@ fn walk<'a>(
             Lang::Kotlin => {
                 handle_kotlin_node(current, src, bound, reads, escapes, file_path, line, frame)
             }
+            Lang::C => {}
         }
         let mut cursor = current.walk();
         let children: Vec<_> = current.named_children(&mut cursor).collect();
@@ -5255,6 +5256,7 @@ fn walk_with_metadata<'a>(
         Lang::Kotlin => {
             handle_kotlin_node(node, src, bound, reads, escapes, file_path, line, frame)
         }
+        Lang::C => {}
     }
     // …then the interprocedural rules, so a precise rule-5 sub-path
     // binding overrides the rule-1 root bind on the same node.

@@ -1910,49 +1910,76 @@ pub fn project_graph_shared(
     db: &crate::graph::GraphDatabase,
     repo: &str,
 ) -> Result<(Vec<crate::schema::GraphNode>, Vec<crate::schema::GraphEdge>), LainError> {
+    Ok((projected_nodes(db, repo)?, projected_edges(db, repo)?.0))
+}
+
+/// The global id of every node of `db`, by local id.
+type GlobalIds = std::collections::HashMap<String, String>;
+
+/// The nodes of `db` under their global ids: one copy of each, made while
+/// reading the graph.
+pub(crate) fn projected_nodes(
+    db: &crate::graph::GraphDatabase,
+    repo: &str,
+) -> Result<Vec<crate::schema::GraphNode>, LainError> {
     let repo_id = RepoId::new(repo).map_err(|e| LainError::InvalidRepoId(e.to_string()))?;
-    let nodes = db.get_all_nodes();
-    let mut local_to_global: std::collections::HashMap<String, String> =
-        std::collections::HashMap::with_capacity(nodes.len());
-    let mut batch_nodes: Vec<crate::schema::GraphNode> = Vec::with_capacity(nodes.len());
-    for n in &nodes {
-        let gid = GlobalId::new(
-            &repo_id,
-            n.node_type.clone(),
-            &n.path,
-            &n.name,
-            n.line_start,
-        );
-        local_to_global.insert(n.id.clone(), gid.as_str().to_string());
-        let mut rewritten = n.clone();
-        rewritten.id = gid.as_str().to_string();
-        rewritten.repo_id = Some(repo.to_string());
-        batch_nodes.push(rewritten);
-    }
-    let mut batch_edges: Vec<crate::schema::GraphEdge> = Vec::new();
-    for edge in db.all_edges() {
-        let Some(src) = local_to_global.get(&edge.source_id) else {
-            continue;
-        };
-        let resolved_target: String = match local_to_global.get(&edge.target_id) {
-            Some(g) => g.clone(),
-            None => match GlobalId::parse(&edge.target_id) {
-                Ok(gid) => gid.as_str().to_string(),
-                Err(_) => continue,
-            },
-        };
-        batch_edges.push(crate::schema::GraphEdge {
-            edge_type: edge.edge_type.clone(),
-            source_id: src.clone(),
-            target_id: resolved_target,
-            weight: edge.weight,
-            cross_repo: false,
-            provenance: edge.provenance.clone(),
-            site: edge.site.clone(),
-            detail: edge.detail.clone(),
-        });
-    }
-    Ok((batch_nodes, batch_edges))
+    let graph = db.graph_ref_for_read();
+    Ok(graph
+        .node_weights()
+        .map(|node| {
+            let mut rewritten = node.clone();
+            rewritten.id = global_id_of(&repo_id, node);
+            rewritten.repo_id = Some(repo.to_string());
+            rewritten
+        })
+        .collect())
+}
+
+/// The edges of `db` between global ids, and the ids used to rewrite them.
+/// An edge with an end that has no global id is left out.
+pub(crate) fn projected_edges(
+    db: &crate::graph::GraphDatabase,
+    repo: &str,
+) -> Result<(Vec<crate::schema::GraphEdge>, GlobalIds), LainError> {
+    let repo_id = RepoId::new(repo).map_err(|e| LainError::InvalidRepoId(e.to_string()))?;
+    let graph = db.graph_ref_for_read();
+    let local_to_global: GlobalIds = graph
+        .node_weights()
+        .map(|node| (node.id.clone(), global_id_of(&repo_id, node)))
+        .collect();
+    let edges = graph
+        .edge_weights()
+        .filter_map(|edge| {
+            let source_id = local_to_global.get(&edge.source_id)?.clone();
+            let target_id = match local_to_global.get(&edge.target_id) {
+                Some(global) => global.clone(),
+                None => GlobalId::parse(&edge.target_id).ok()?.as_str().to_string(),
+            };
+            Some(crate::schema::GraphEdge {
+                edge_type: edge.edge_type.clone(),
+                source_id,
+                target_id,
+                weight: edge.weight,
+                cross_repo: false,
+                provenance: edge.provenance.clone(),
+                site: edge.site.clone(),
+                detail: edge.detail.clone(),
+            })
+        })
+        .collect();
+    Ok((edges, local_to_global))
+}
+
+fn global_id_of(repo: &RepoId, node: &crate::schema::GraphNode) -> String {
+    GlobalId::new(
+        repo,
+        node.node_type.clone(),
+        &node.path,
+        &node.name,
+        node.line_start,
+    )
+    .as_str()
+    .to_string()
 }
 
 /// The snapshot projection path (`§8.5`): take a per-repo
@@ -1966,9 +1993,9 @@ pub fn project_graph(
     repo: &str,
     backend: Arc<PetgraphBackend>,
 ) -> Result<(), LainError> {
-    let (batch_nodes, batch_edges) = project_graph_shared(db, repo)?;
-    backend.upsert_nodes_batch(&batch_nodes)?;
-    backend.upsert_edges_batch(&batch_edges)?;
+    // Nodes are written and freed before the edges are read.
+    backend.upsert_nodes_batch(&projected_nodes(db, repo)?)?;
+    backend.upsert_edges_batch(&projected_edges(db, repo)?.0)?;
     Ok(())
 }
 

@@ -858,6 +858,13 @@ pub const CAPABILITIES: &[Capability] = &[
         "listing every endpoint a service owns",
     ),
     c(
+        "get_qnx_ipc_map",
+        Package::Contracts,
+        Level::Power,
+        "QNX servers, every client send site, struct layouts and private struct copies",
+        "changing a QNX message struct or path, or asking who sends to it",
+    ),
+    c(
         "get_contract",
         Package::Contracts,
         Level::Power,

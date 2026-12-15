@@ -4,7 +4,8 @@
 //! PR 16 ships the first two: `list_services` and `get_service`. The
 //! rest (`prepare_snapshot`, `get_snapshot`, `list_contracts`,
 //! `get_contract`, `list_unresolved`, `check_binding`, `diff_contracts`,
-//! `trace_impact`, `get_coverage`, `resolve_evidence`, `read_source`)
+//! `trace_impact`, `get_coverage`, `resolve_evidence`, `read_source`,
+//! `get_qnx_ipc_map`)
 //! land with PR 11/13. Each tool lives in its own file under this
 //! module (one per group); the inventory registration is in `services.rs`
 //! for PR 16.

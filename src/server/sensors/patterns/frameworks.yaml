@@ -23,6 +23,34 @@
 
 languages:
 
+  # ── C: QNX message passing ───────────────────────────────────────
+  # The server registers a path and is the provider. `open` is only IPC in a
+  # file that also includes the kernel-call header or sends messages; elsewhere
+  # it is file I/O.
+  # `fd = open(..)` is followed to the sends by `sensors/qnx_c.rs`.
+  c:
+    - id: qnx-resmgr-attach
+      kind: topic_producer
+      broker: qnx
+      path_regex: '\bresmgr_attach\s*\(\s*[^,]+,\s*[^,]+,\s*(?:"([^"]+)"|([A-Za-z_]\w*))'
+    - id: qnx-name-attach
+      kind: topic_producer
+      broker: qnx
+      path_regex: '\bname_attach\s*\(\s*[^,]+,\s*(?:"([^"]+)"|([A-Za-z_]\w*))'
+    - id: qnx-name-open
+      kind: topic_consumer
+      broker: qnx
+      path_regex: '\bname_open\s*\(\s*(?:"([^"]+)"|([A-Za-z_]\w*))'
+    - id: qnx-open-dev
+      kind: topic_consumer
+      broker: qnx
+      requires: sys/neutrino.h|MsgSend
+      path_regex: '\bopen(?:64)?\s*\(\s*(?:"([^"\\]+)"|([A-Za-z_]\w*))'
+    - id: qnx-msgsend
+      kind: topic_consumer
+      broker: qnx
+      path_regex: '\bMsgSend(?:nc|v|vnc|sv|svnc|vs|vsnc|Pulse|PulsePtr)?(?:_r)?\s*\(\s*([A-Za-z_]\w*)'
+
   # ── Python ───────────────────────────────────────────────────────
   python:
     - id: fastapi-route

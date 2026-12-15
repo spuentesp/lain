@@ -362,6 +362,7 @@ fn lang_yaml_key(lang: Lang) -> &'static str {
         Lang::CSharp => "csharp",
         Lang::Ruby => "ruby",
         Lang::Kotlin => "kotlin",
+        Lang::C => "c",
     }
 }
 
@@ -1053,7 +1054,7 @@ impl FileContext {
             // Workstream 5: C# / Ruby / Kotlin don't carry
             // ctor-base_url resolution either; the receiver-side
             // detection fires at the call site.
-            Lang::CSharp | Lang::Ruby | Lang::Kotlin => {}
+            Lang::CSharp | Lang::Ruby | Lang::Kotlin | Lang::C => {}
             // `Ts` / `Tsx` share the `tsjs` bucket — the
             // existing parser uses `tree_sitter_javascript` for both,
             // and `lang_for_path` routes .ts/.tsx to `Lang::Ts` /

@@ -134,6 +134,78 @@ pub enum ContractFact {
     OrmModel(OrmModelFact),
     OrmTable(OrmTableFact),
     OrmColumn(OrmColumnFact),
+    QnxPayload(QnxPayloadFact),
+    QnxImageEntry(QnxImageEntryFact),
+    QnxWaitFor(QnxWaitForFact),
+    /// The C layout behind a `Schema`: rides next to the `Schema` fact.
+    QnxStruct(QnxStructFact),
+    /// Rides on a QNX `Topic` hub next to `Provider`: where it is registered.
+    QnxServer(QnxServerFact),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxPayloadFact {
+    pub broker: String,
+    pub topic: String,
+    pub type_name: String,
+    /// The header in the client's own repository that defines the type.
+    pub header: Option<String>,
+    /// Every header the sending file includes, as written.
+    #[serde(default)]
+    pub includes: Vec<String>,
+}
+
+/// A struct's members in declaration order. QNX sends them as raw bytes, so
+/// order and exact C type are the contract.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxStructFact {
+    /// Other names of the struct: its tag and further typedefs.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Preprocessor branches decide the members. All candidates are listed.
+    pub conditional: bool,
+    pub fields: Vec<QnxStructField>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxStructField {
+    pub path: String,
+    pub c_type: String,
+}
+
+/// The `resmgr_attach` / `name_attach` calls that register a path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxServerFact {
+    pub sites: Vec<QnxServerSite>,
+    /// Headers the registering files include, as written.
+    pub includes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct QnxServerSite {
+    pub path: String,
+    pub line: u32,
+    pub call: String,
+    /// Registered with `_RESMGR_FLAG_DIR`: the server answers for every path
+    /// below this one too.
+    pub directory: bool,
+    /// The path is a default that the server can replace when it starts.
+    pub default_path: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxImageEntryFact {
+    pub target: String,
+    pub buildfile: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QnxWaitForFact {
+    pub path: String,
+    pub binary: Option<String>,
+    pub buildfile: String,
+    pub line: u32,
 }
 
 impl ContractFact {
@@ -501,6 +573,9 @@ pub struct TopicConsumerFact {
 pub enum TopicConsumerKind {
     Subscription,
     Scheduled,
+    QnxConnect,
+    QnxSend,
+    QnxWaitFor,
 }
 
 /// The host side of a `NormalizedUrl`. `Env` is the list of env-var
@@ -1208,6 +1283,12 @@ pub enum UnresolvedReason {
     /// URL) is not a call the product makes, so it is not a gap to fix.
     /// Test sites that DO bind keep their edge (tagged `usage=test`).
     NotACall,
+    /// A QNX path relative to the process's working directory, which the
+    /// source does not say.
+    RelativePath,
+    /// A QNX path on another Qnet node (`/net/<node>/..`). Which deployment
+    /// answers there is not in the source.
+    RemoteNode,
 }
 
 /// A JSON pointer (or, here, JSON path) into a payload. Segments are
@@ -1385,6 +1466,31 @@ pub type EndpointId = (ServiceName, ContractKey);
 #[cfg(test)]
 mod default_evidence_regressions {
     use super::*;
+
+    /// Saved graphs store a variant as its position, so a variant added
+    /// anywhere but at the end makes every later one unreadable.
+    #[test]
+    fn released_contract_facts_keep_their_position_on_disk() {
+        let position = |fact: &ContractFact| {
+            let bytes = bincode::serde::encode_to_vec(fact, bincode::config::legacy()).unwrap();
+            u32::from_le_bytes(bytes[..4].try_into().unwrap())
+        };
+        let last_before_qnx = ContractFact::OrmColumn(OrmColumnFact {
+            orm: String::new(),
+            table: String::new(),
+            column: String::new(),
+            migration: None,
+        });
+        let first_qnx = ContractFact::QnxPayload(QnxPayloadFact {
+            broker: String::new(),
+            topic: String::new(),
+            type_name: String::new(),
+            header: None,
+            includes: Vec::new(),
+        });
+        assert_eq!(position(&last_before_qnx), 19);
+        assert_eq!(position(&first_qnx), 20);
+    }
     #[test]
     fn url_default_metadata_preserves_json_compatibility_and_binary_roundtrips() {
         let raw = r#"{"method":{"Known":"Get"},"url":{"host":{"Literal":"api"},"template":"/"},"via":{"Library":{"name":"fetch"}},"url_expr":"api","reads_complete":true}"#;

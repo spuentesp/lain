@@ -507,6 +507,10 @@ async fn every_contract_tool_is_byte_identical_across_transports() {
         ("list_services", json!({"snapshot": base_id, "limit": 50})),
         ("list_contracts", json!({"snapshot": base_id, "limit": 100})),
         (
+            "get_qnx_ipc_map",
+            json!({"snapshot": base_id, "include_system": false}),
+        ),
+        (
             "get_contract",
             json!({"snapshot": base_id, "key": "http:GET /api/orders/{}"}),
         ),

@@ -291,9 +291,9 @@ impl PetgraphBackend {
         drop(decode_timing);
         let index_timing = super::startup_cache::StartupTiming::start("federation_global_id_index");
         let index = DashMap::new();
-        for node in db.get_all_nodes() {
+        for node in db.graph_ref_for_read().node_weights() {
             if let Ok(global_id) = GlobalId::parse(&node.id) {
-                index.insert(node.id, global_id);
+                index.insert(node.id.clone(), global_id);
             }
         }
         drop(index_timing);

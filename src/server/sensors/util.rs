@@ -6,6 +6,7 @@
 use crate::graph::GraphDatabase;
 use crate::schema::{EdgeType, GraphEdge, GraphNode, NodeType, RepoNamespace};
 use std::path::Path;
+use std::sync::Arc;
 use tree_sitter::{Language, Parser, Tree};
 
 // Forward the patterns module into this file's scope so the deny-list
@@ -47,6 +48,7 @@ pub enum Lang {
     CSharp,
     Ruby,
     Kotlin,
+    C,
 }
 
 /// Map a source-file path's extension to a [`Lang`]. `None` for files
@@ -109,6 +111,7 @@ fn grammar_for(lang: Lang) -> Language {
         Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+        Lang::C => tree_sitter_c::LANGUAGE.into(),
     }
 }
 
@@ -201,11 +204,17 @@ pub fn with_current_patterns<R>(patterns: &Patterns, f: impl FnOnce() -> R) -> R
     }
 }
 
+/// How much file text one indexing pass keeps. Files read after that are read
+/// from disk by each sensor that needs them.
+const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
+
 struct WorkspaceScanCache {
     root: std::path::PathBuf,
     django_analysis: Option<std::sync::Arc<super::django_orm_sensor::Analysis>>,
     walked_files: Option<std::sync::Arc<Vec<std::path::PathBuf>>>,
-    file_contents: std::collections::HashMap<std::path::PathBuf, Option<std::sync::Arc<str>>>,
+    file_contents: std::collections::HashMap<std::path::PathBuf, Option<Arc<str>>>,
+    /// Total size of `file_contents`.
+    cached_bytes: usize,
 }
 
 thread_local! {
@@ -224,6 +233,7 @@ pub fn with_workspace_scan_cache<R>(root: &Path, f: impl FnOnce() -> R) -> R {
             django_analysis: None,
             walked_files: None,
             file_contents: std::collections::HashMap::new(),
+            cached_bytes: 0,
         }))
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
@@ -260,7 +270,9 @@ pub(crate) fn django_analysis(root: &Path) -> std::sync::Arc<super::django_orm_s
     analysis
 }
 
-fn read_cached_or_fs(root: &Path, path: &Path) -> Option<String> {
+/// The text of `path`, from the scan cache of `root` when it holds it. Every
+/// caller gets the same buffer.
+pub fn read_cached_or_fs(root: &Path, path: &Path) -> Option<Arc<str>> {
     const MAX_CACHEABLE_BYTES: usize = 2 * 1024 * 1024;
     let cached = WORKSPACE_SCAN_CACHE.with(|cell| {
         let borrow = cell.borrow();
@@ -268,35 +280,41 @@ fn read_cached_or_fs(root: &Path, path: &Path) -> Option<String> {
         cache.file_contents.get(path).cloned()
     });
     if let Some(entry) = cached {
-        return entry.map(|s| s.to_string());
+        return entry;
     }
-    let content = std::fs::read_to_string(path).ok();
+    let content: Option<Arc<str>> = std::fs::read_to_string(path).ok().map(Arc::from);
+    let size = content.as_ref().map_or(0, |text| text.len());
     WORKSPACE_SCAN_CACHE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(cache) = borrow.as_mut().filter(|c| c.root == root) {
-            match &content {
-                Some(s) if s.len() <= MAX_CACHEABLE_BYTES => {
-                    cache
-                        .file_contents
-                        .insert(path.to_path_buf(), Some(std::sync::Arc::from(s.as_str())));
-                }
-                None => {
-                    cache.file_contents.insert(path.to_path_buf(), None);
-                }
-                _ => {}
+            if size <= MAX_CACHEABLE_BYTES && cache.cached_bytes + size <= MAX_CACHED_BYTES {
+                cache.cached_bytes += size;
+                cache
+                    .file_contents
+                    .insert(path.to_path_buf(), content.clone());
             }
         }
     });
     content
 }
 
-/// A file found by [`walk_workspace`].
-pub struct WalkedFile(std::path::PathBuf);
+/// A file found by [`walk_workspace`]: a position in the shared list.
+pub struct WalkedFile {
+    files: Arc<Vec<std::path::PathBuf>>,
+    index: usize,
+}
 
 impl WalkedFile {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.files[self.index]
     }
+}
+
+fn walked(files: Arc<Vec<std::path::PathBuf>>) -> impl Iterator<Item = WalkedFile> {
+    (0..files.len()).map(move |index| WalkedFile {
+        files: Arc::clone(&files),
+        index,
+    })
 }
 
 /// Extensions the route-shaped sensors (http, entry points) scan.
@@ -318,7 +336,7 @@ pub fn ext_in(path: &Path, exts: &'static [&'static str]) -> Option<&'static str
 pub fn scan_files<'a, T: 'a>(
     root: &'a Path,
     select: impl Fn(&Path) -> Option<T> + 'a,
-) -> impl Iterator<Item = (std::path::PathBuf, String, T)> + 'a {
+) -> impl Iterator<Item = (std::path::PathBuf, Arc<str>, T)> + 'a {
     walk_workspace(root).filter_map(move |entry| {
         let path = entry.path();
         let tag = select(path)?;
@@ -343,12 +361,7 @@ pub fn walk_workspace(root: &Path) -> impl Iterator<Item = WalkedFile> {
             .filter(|c| c.root == root)
             .and_then(|c| c.walked_files.clone())
     }) {
-        return cached
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(WalkedFile);
+        return walked(cached);
     }
 
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
@@ -394,13 +407,14 @@ pub fn walk_workspace(root: &Path) -> impl Iterator<Item = WalkedFile> {
             }
         }
     }
+    let files = Arc::new(files);
     WORKSPACE_SCAN_CACHE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(cache) = borrow.as_mut().filter(|c| c.root == root) {
-            cache.walked_files = Some(std::sync::Arc::new(files.clone()));
+            cache.walked_files = Some(Arc::clone(&files));
         }
     });
-    files.into_iter().map(WalkedFile)
+    walked(files)
 }
 
 /// Whether any directory or file name between `root` and `path` starts with a
@@ -925,7 +939,19 @@ enum Slot {
 /// surface a Celery match and the joiner would never see a
 /// `scheduled` Topic.
 pub fn walk_idioms(idioms: &[CompiledIdiom], line: &str, line_no: u32) -> Vec<IdiomMatch> {
-    let mut out: Vec<IdiomMatch> = Vec::new();
+    walk_idioms_at(idioms, line, line_no)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
+}
+
+/// [`walk_idioms`], with the byte offset in `line` where each match starts.
+pub fn walk_idioms_at(
+    idioms: &[CompiledIdiom],
+    line: &str,
+    line_no: u32,
+) -> Vec<(usize, IdiomMatch)> {
+    let mut out: Vec<(usize, IdiomMatch)> = Vec::new();
     for idiom in idioms {
         let roles = group_roles(idiom.kind);
         for cap in idiom.regex.captures_iter(line) {
@@ -943,14 +969,16 @@ pub fn walk_idioms(idioms: &[CompiledIdiom], line: &str, line_no: u32) -> Vec<Id
                     }
                 }
             }
-            out.push(IdiomMatch {
+            let start = cap.get(0).map_or(0, |m| m.start());
+            let found = IdiomMatch {
                 framework_id: idiom.id.clone(),
                 kind: idiom.kind,
                 broker: idiom.broker.clone(),
                 literal,
                 identifier,
                 line: line_no,
-            });
+            };
+            out.push((start, found));
         }
     }
     out
@@ -1157,7 +1185,13 @@ mod tests {
         std::fs::write(root.path().join(".semgrep/rule.py"), "x").unwrap();
         std::fs::write(root.path().join("app.py"), "y").unwrap();
         let walked: Vec<String> = walk_workspace(root.path())
-            .map(|f| f.0.strip_prefix(root.path()).unwrap().display().to_string())
+            .map(|f| {
+                f.path()
+                    .strip_prefix(root.path())
+                    .unwrap()
+                    .display()
+                    .to_string()
+            })
             .collect();
         assert!(walked.contains(&"app.py".to_string()), "{walked:?}");
         assert!(
@@ -1415,7 +1449,7 @@ mod read_cache_boundary_tests {
 
     const LIMIT: usize = 2 * 1024 * 1024;
 
-    fn read_twice_around_a_change(content: &str) -> (Option<String>, Option<String>) {
+    fn read_twice_around_a_change(content: &str) -> (Option<Arc<str>>, Option<Arc<str>>) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("f.txt");
         std::fs::write(&file, content).unwrap();
@@ -1425,6 +1459,41 @@ mod read_cache_boundary_tests {
             let second = read_cached_or_fs(dir.path(), &file);
             (first, second)
         })
+    }
+
+    #[test]
+    fn every_reader_of_a_file_shares_one_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.c");
+        std::fs::write(&file, "int main(void) { return 0; }").unwrap();
+        with_workspace_scan_cache(dir.path(), || {
+            let first = read_cached_or_fs(dir.path(), &file).unwrap();
+            let second = read_cached_or_fs(dir.path(), &file).unwrap();
+            let scanned = scan_files(dir.path(), |_| Some(())).next().unwrap().1;
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            assert_eq!(first.as_ptr(), scanned.as_ptr());
+        });
+    }
+
+    #[test]
+    fn the_cache_stops_keeping_files_at_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "x".repeat(LIMIT);
+        let files: Vec<_> = (0..MAX_CACHED_BYTES / LIMIT + 3)
+            .map(|n| dir.path().join(format!("{n}.txt")))
+            .collect();
+        with_workspace_scan_cache(dir.path(), || {
+            for file in &files {
+                std::fs::write(file, &text).unwrap();
+                assert!(read_cached_or_fs(dir.path(), file).is_some());
+                std::fs::remove_file(file).unwrap();
+            }
+            let kept = files
+                .iter()
+                .filter(|file| read_cached_or_fs(dir.path(), file).is_some())
+                .count();
+            assert_eq!(kept, MAX_CACHED_BYTES / LIMIT);
+        });
     }
 
     #[test]
@@ -1474,8 +1543,8 @@ mod walk_cache_root_tests {
 
     fn names(files: impl Iterator<Item = WalkedFile>) -> Vec<String> {
         let mut names: Vec<String> = files
-            .filter(|f| f.0.is_file())
-            .map(|f| f.0.file_name().unwrap().to_string_lossy().into_owned())
+            .filter(|f| f.path().is_file())
+            .map(|f| f.path().file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         names.sort();
         names

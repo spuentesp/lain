@@ -12,6 +12,158 @@ use serde_yaml::Value;
 
 use crate::federation::contracts::model::ServiceName;
 
+/// A literal binary or startup dependency declared by a QNX mkifs
+/// buildfile. Buildfile variables are deliberately left unresolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QnxBuildfile {
+    pub entries: Vec<QnxImageEntry>,
+    pub waits: Vec<QnxWaitFor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QnxImageEntry {
+    pub target: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QnxWaitFor {
+    pub path: String,
+    pub binary: Option<String>,
+    pub line: u32,
+}
+
+/// Read the `waitfor` lines of a start-up shell script. The program before one
+/// may run in the background, so none is named.
+pub fn parse_qnx_start_script(text: &str) -> QnxBuildfile {
+    let waits = (1u32..)
+        .zip(text.lines())
+        .filter_map(|(line, command)| {
+            let mut words = command.split_whitespace();
+            let path = words
+                .next()
+                .filter(|word| *word == "waitfor")
+                .and(words.next())?;
+            Some(QnxWaitFor {
+                path: path.to_owned(),
+                binary: None,
+                line,
+            })
+        })
+        .collect();
+    QnxBuildfile {
+        entries: Vec::new(),
+        waits,
+    }
+}
+
+/// Read literal image targets and `waitfor` statements from a mkifs
+/// buildfile. Variable and search path expansion are intentionally omitted.
+pub fn parse_qnx_buildfile(text: &str) -> QnxBuildfile {
+    let lines: Vec<_> = text.lines().collect();
+    let mut result = QnxBuildfile {
+        entries: Vec::new(),
+        waits: Vec::new(),
+    };
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim();
+        let line_number = index as u32 + 1;
+        if line.is_empty() || line.starts_with('#') {
+            index += 1;
+            continue;
+        }
+        let (attributes, rest) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .map_or(("", line), |(attributes, rest)| (attributes, rest.trim()));
+        let inline = rest
+            .split_once('=')
+            .filter(|(_, value)| value.trim_start().starts_with('{'));
+        if let Some((target, first)) = inline {
+            let target = target.trim();
+            // A script and a boot file (`.bootstrap`) are not programs.
+            if attributes != "+script" && !target.is_empty() && !target.starts_with('.') {
+                result.entries.push(QnxImageEntry {
+                    target: target.to_owned(),
+                    line: line_number,
+                });
+            }
+            let mut block = Vec::new();
+            let mut depth = 0_i32;
+            let mut current = first;
+            loop {
+                depth += current.matches('{').count() as i32;
+                depth -= current.matches('}').count() as i32;
+                block.push((index as u32 + 1, current.trim()));
+                index += 1;
+                if depth <= 0 || index >= lines.len() {
+                    break;
+                }
+                current = lines[index];
+            }
+            let commands: Vec<_> = block
+                .iter()
+                .filter_map(|(line, value)| {
+                    let value = value.trim();
+                    if value == "{" || value == "}" {
+                        return None;
+                    }
+                    let value = value.strip_prefix("{ ").unwrap_or(value);
+                    let value = value
+                        .strip_suffix(" {")
+                        .or_else(|| value.strip_suffix(" }"))
+                        .unwrap_or(value)
+                        .trim();
+                    (!value.is_empty() && !value.starts_with('#'))
+                        .then_some((*line, value.to_owned()))
+                })
+                .collect();
+            for (position, (wait_line, command)) in commands.iter().enumerate() {
+                let Some(rest) = command.strip_prefix("waitfor") else {
+                    continue;
+                };
+                let path = rest.split_whitespace().next().unwrap_or_default();
+                if path.is_empty() {
+                    continue;
+                }
+                let binary = commands[position + 1..]
+                    .iter()
+                    .find(|(_, next)| !next.starts_with("waitfor"))
+                    .and_then(|(_, next)| next.split_whitespace().next())
+                    .filter(|token| token.starts_with('/') && !token.starts_with("${"))
+                    .map(str::to_owned);
+                result.waits.push(QnxWaitFor {
+                    path: path.to_owned(),
+                    binary,
+                    line: *wait_line,
+                });
+            }
+            continue;
+        }
+
+        let target = rest
+            .split_once('=')
+            .map(|(target, _)| target.trim())
+            .unwrap_or(rest)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if !target.is_empty()
+            && !target.contains('$')
+            && !target.starts_with("waitfor")
+            && !target.starts_with("[+")
+        {
+            result.entries.push(QnxImageEntry {
+                target: target.to_owned(),
+                line: line_number,
+            });
+        }
+        index += 1;
+    }
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposePort {
     /// The host port, when the port is published (`8000:8080`).
@@ -146,6 +298,53 @@ pub fn producer_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qnx_buildfile_reads_literal_entries_and_waitfor_commands() {
+        let parsed = parse_qnx_buildfile(
+            "[type=link] /bin/devc-sensor = ${QNX_TARGET}/bin/devc-sensor\nhelper-binary\n[+script] startup = {\n waitfor /dev/sensor 10\n /bin/consumer\n}\n${QNX_TARGET}/bin/ignored\n",
+        );
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].target, "/bin/devc-sensor");
+        assert_eq!(parsed.entries[1].target, "helper-binary");
+        assert_eq!(parsed.waits.len(), 1);
+        assert_eq!(parsed.waits[0].path, "/dev/sensor");
+        assert_eq!(parsed.waits[0].binary.as_deref(), Some("/bin/consumer"));
+    }
+
+    #[test]
+    fn qnx_buildfile_leaves_unresolved_waitfor_binary_absent() {
+        let parsed = parse_qnx_buildfile("[+script] startup = {\n waitfor ${DEVICE_PATH}\n}\n");
+        assert_eq!(parsed.waits.len(), 1);
+        assert_eq!(parsed.waits[0].path, "${DEVICE_PATH}");
+        assert_eq!(parsed.waits[0].binary, None);
+    }
+
+    #[test]
+    fn qnx_buildfile_reads_an_inline_file_as_one_entry() {
+        let parsed = parse_qnx_buildfile(
+            "[virtual=x86_64,multiboot] .bootstrap = {\n startup-x86 -v\n}\n[perms=0555] check.sh = {\necho \"=== a\"\nwaitfor /dev/sensor\nif true; then { brake-client; } fi\n}\nnotes = { one line }\n[type=link] ls=toybox\nbrake-client\n",
+        );
+        let targets: Vec<_> = parsed
+            .entries
+            .iter()
+            .map(|e| (e.target.as_str(), e.line))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("check.sh", 4),
+                ("notes", 9),
+                ("ls", 10),
+                ("brake-client", 11)
+            ]
+        );
+        assert_eq!(parsed.waits.len(), 1);
+        assert_eq!(
+            (parsed.waits[0].path.as_str(), parsed.waits[0].line),
+            ("/dev/sensor", 6)
+        );
+    }
 
     fn owner() -> ServiceName {
         ServiceName("storefront-svc".into())

@@ -42,6 +42,46 @@ pub struct ContractIndex {
     pub unnormalized: Vec<GlobalId>,
     /// Rebuilt from live/pinned source. Never serialized or cached as evidence.
     pub rust_rpcs: BTreeMap<GlobalId, super::rust_rpc::RustRpcDetail>,
+    /// Per send site, the payload's relation to the server's definition.
+    pub qnx_payloads: BTreeMap<GlobalId, Vec<QnxPayloadAssociation>>,
+    pub qnx_image_entries: Vec<(
+        GlobalId,
+        crate::federation::contracts::model::QnxImageEntryFact,
+    )>,
+    pub qnx_waitfors: Vec<(
+        GlobalId,
+        crate::federation::contracts::model::QnxWaitForFact,
+    )>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QnxPayloadAssociation {
+    pub endpoint: EndpointId,
+    pub type_name: String,
+    /// The server's definition, when the association is known.
+    pub schema: Option<GlobalId>,
+    /// The client's own definition.
+    pub local_schema: Option<GlobalId>,
+    pub association: QnxPayloadAssociationKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QnxPayloadAssociationKind {
+    /// Client and server read one definition.
+    Shared,
+    /// The client has its own definition of the type.
+    LocalCopy,
+    Unresolved,
+}
+
+impl QnxPayloadAssociationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::LocalCopy => "local_copy",
+            Self::Unresolved => "unresolved",
+        }
+    }
 }
 
 impl ContractIndex {
@@ -246,7 +286,8 @@ pub fn node_type_of(fact: &ContractFact) -> NodeType {
     match fact {
         ContractFact::Provider(_) => NodeType::HttpRoute,
         ContractFact::Consumer(_) => NodeType::HttpClientCall,
-        ContractFact::Schema { .. } => NodeType::Schema,
+        ContractFact::Schema { .. } | ContractFact::QnxStruct(_) => NodeType::Schema,
+        ContractFact::QnxServer(_) => NodeType::Topic,
         ContractFact::Field(_) => NodeType::Field,
         ContractFact::FieldRead(_) => NodeType::FieldRef,
         // §6.7 (stretch): topic subscribers ride on `TopicConsumer`.
@@ -255,6 +296,9 @@ pub fn node_type_of(fact: &ContractFact) -> NodeType {
         // parsing edges. The schema carries `NodeType::Topic` for
         // the producer-side; consumers are still function-shaped.
         ContractFact::TopicConsumer(_) => NodeType::Function,
+        ContractFact::QnxPayload(_)
+        | ContractFact::QnxImageEntry(_)
+        | ContractFact::QnxWaitFor(_) => NodeType::Function,
         // Phase D (spec §7): a `Table` contract payload maps to a
         // `Table` node. The payload carries `(service, name)`; the
         // joiner fills `service` later, so an empty `service` at

@@ -511,9 +511,10 @@ are documented where they are central to the workflow they belong to:
   `get_cross_repo_blast_radius` (pass `repo_id` to disambiguate; the
   old `_for_repo` variant remains as a dispatch alias).
 - **Contract federation** ([`superpowers/specs/2026-10-02-contract-coverage-and-protocols-design.md`](superpowers/specs/2026-10-02-contract-coverage-and-protocols-design.md)):
-  the `contracts` package adds 16 read-only tools in five groups
+  the `contracts` package adds 17 read-only tools in five groups
   (§12): `list_services`, `get_service`, `prepare_snapshot`,
   `get_snapshot`, `list_service_refs`, `list_contracts`, `get_contract`,
+  `get_qnx_ipc_map`,
   `list_unresolved`, `check_binding`, `apply_contract_context`,
   `diff_contracts`, `trace_impact`, `trace_flow`, `get_coverage`,
   `resolve_evidence`, `read_source`.

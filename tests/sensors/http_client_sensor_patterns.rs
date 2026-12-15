@@ -142,5 +142,6 @@ fn lang_yaml_key(lang: Lang) -> &'static str {
         Lang::CSharp => "csharp",
         Lang::Ruby => "ruby",
         Lang::Kotlin => "kotlin",
+        Lang::C => "c",
     }
 }
