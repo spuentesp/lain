@@ -558,3 +558,84 @@ Until that lands, adding a bus with a new broker label is a YAML entry
 plus at most one `broker_for` arm — still no new design, but a code change
 rather than a data change. Extracting the patterns to the
 `<repo>/.lain/patterns` surface makes adding a bus data end to end.
+
+### QNX message passing
+
+QNX IPC uses the topic contract with broker `qnx`. `resmgr_attach` and
+`name_attach` register a path and are providers; `name_open`, `open` and the
+`MsgSend` family are consumers. `open` counts only in a file that includes
+`sys/neutrino.h` or sends messages, and for a path outside `/dev` only when a
+message is sent on it: otherwise it may be a file. A repository that only opens a path is not its provider.
+
+A connection and a send are separate sites, and only a send carries a payload
+type. A send is tied to a connection made in the same function, or to a
+file-scope variable that only connect calls in that file set. When a function
+sends a `void *` parameter, its callers in the same file are the typed sends.
+Paths built at run time or from several parts (`"/dev/" NAME`), a macro with a
+different value per `#ifdef` branch, a handle that can hold connections to
+different paths, and sends on a handle from elsewhere are listed as unresolved, and
+so are relative paths (`RelativePath`) and paths on another Qnet node
+(`/net/<node>/..`, `RemoteNode`).
+
+**Server paths.** A server often keeps its path in a variable that an option can
+replace. The path it starts with is used, and the server site says
+`default_path: true`. The same pattern in a client stays unresolved.
+
+**Directories.** A server registered with `_RESMGR_FLAG_DIR` answers for every
+path below its own. A client path that nothing registers binds to the longest
+such directory, with `binding: "prefix"` and confidence 0.7, because the source
+does not say which servers run together. Two equally long candidates bind
+nothing. `opens` on each client site is the path as the client wrote it.
+
+**Which struct definition applies.** The definition in the provider's
+repository is used. If it has none, the headers included by the registering
+files name it, and the match must be unique across the federation; a type name
+alone is never enough. Each send is then `shared` (client and provider use one
+definition), `local_copy` (the client has its own) or `unresolved`.
+
+**Layout changes.** `diff_contracts` compares the ordered fields and their
+exact C types, including array sizes, and adds a `qnx` object to the change:
+
+- `LayoutChanged` / `NeedsInvestigation`: the clients need a rebuild.
+- `DefinitionMismatch` / `Verified`: a client's own copy differs from the
+  provider's new definition. It is `NeedsInvestigation` when `conditional` is
+  true, because preprocessor branches decide the real layout.
+
+An array size or a scalar typedef defined in the same header is compared by what
+it stands for, so `#define LEN 16` becoming `32` is a layout change. The diff's
+`coverage.complete` is false while an unresolved call may go to a changed path.
+
+**Limits.**
+
+- Only C is read. C++ sources (`.cc`, `.cpp`, `.cxx`) are not scanned for
+  servers, clients or sends.
+- A server whose path is only known at run time is not in the map. It is counted
+  in `get_coverage` with the other producers that have no name.
+- When two repositories register the same path, a client is listed under both:
+  which one runs is not in the source.
+- Structs are read from a repository's headers when its code includes a QNX
+  IPC header, or when it has no C or C++ sources (a shared header repository).
+- A Qnet path is listed as written, not bound to the same path on this node.
+- A field added at the end is reported like any other layout change: `sizeof`
+  grows, and the server's length check is not analysed.
+- A subpath of a path registered without `_RESMGR_FLAG_DIR` stays unresolved.
+- A file-scope handle without `static` could also be set from another file; only
+  the file that declares it is read.
+- A path constant is resolved from the same file or a header it includes with
+  quotes, in the same repository. Include directories are not read from makefiles:
+  a header that is not beside the source must be the only one its name fits.
+- Structs embedded from a different header are not expanded.
+- A client that edits only its own copy is not reported as a change.
+- Layouts are compared as declared in source. Compiler padding, alignment and
+  target ABI are not computed.
+
+The mkifs sensor records literal image entries and `waitfor` dependencies from
+`.build` files, and `waitfor` from the `post_start.*` snippets of `mkqnximage`.
+
+The fixture is also checked against a running system. With QNX SDP 8.0 and
+QEMU, `tests/fixtures/qnx/qemu/run.sh <output directory> [insert-flags]`
+compiles it with `qcc`, boots it, and compares the console with the expected
+map and diff: the paths in the namespace must be the hubs, and the client
+whose message is read wrongly must be the one reported as `Verified`. The
+console of the last run is in `evidence.txt` and `evidence-insert-flags.txt`
+beside the script. CI does not run this, because the SDK needs a licence.

@@ -69,7 +69,8 @@ pub struct FrameworkDef {
     #[serde(default)]
     pub broker: Option<String>,
     /// Substring the source file must contain for this entry to apply (the Go
-    /// import path `sarama`, say). `None` applies to every file.
+    /// import path `sarama`, say), or several separated by `|`, of which one is
+    /// enough. `None` applies to every file.
     #[serde(default)]
     pub requires: Option<String>,
     /// Verbs the framework's call shape can take. Lower-case strings
@@ -1450,6 +1451,7 @@ fn grammar_for_yaml_key(lang_yaml: &str) -> Option<tree_sitter::Language> {
         "csharp" => Some(Lang::CSharp),
         "ruby" => Some(Lang::Ruby),
         "kotlin" => Some(Lang::Kotlin),
+        "c" => Some(Lang::C),
         // `ts` / `tsx` directories are not currently emitted by the
         // override walker (the bundled patterns split TypeScript and
         // JavaScript under a single `tsjs/` bucket) but the route is
@@ -1512,6 +1514,7 @@ fn lang_key(lang: Lang) -> &'static str {
         Lang::CSharp => "csharp",
         Lang::Ruby => "ruby",
         Lang::Kotlin => "kotlin",
+        Lang::C => "c",
     }
 }
 
@@ -1595,6 +1598,7 @@ fn route_pattern_key(lang: Lang, def: &FrameworkDef) -> String {
         Lang::CSharp => "csharp",
         Lang::Ruby => "ruby",
         Lang::Kotlin => "kotlin",
+        Lang::C => "c",
     };
     format!("{prefix}-{}", def.id)
 }
@@ -1809,7 +1813,7 @@ fn method_capture_for(def: &FrameworkDef) -> (Option<Cow<'_, str>>, HttpMethod) 
 fn build_route_patterns(registry: &Patterns) -> BTreeMap<String, RoutePattern> {
     let mut patterns = BTreeMap::new();
 
-    let langs: [Lang; 8] = [
+    let langs: [Lang; 9] = [
         Lang::Rust,
         Lang::Python,
         Lang::TsJs,
@@ -1818,6 +1822,7 @@ fn build_route_patterns(registry: &Patterns) -> BTreeMap<String, RoutePattern> {
         Lang::CSharp,
         Lang::Ruby,
         Lang::Kotlin,
+        Lang::C,
     ];
 
     for lang in langs {

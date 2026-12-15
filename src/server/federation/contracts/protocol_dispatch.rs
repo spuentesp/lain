@@ -119,13 +119,26 @@ impl ProtocolDispatch for TopicDispatch {
         // consumer onto `coverage.unnormalized`. Producer sites with
         // the same sentinel are dropped at the sensor — only consumers
         // reach the dispatch.
-        if topic_consumer.name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL {
+        use crate::federation::contracts::model::UnresolvedReason;
+        let unbindable =
+            if topic_consumer.name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL {
+                Some(UnresolvedReason::DynamicTopic)
+            } else if topic_consumer.broker != "qnx" {
+                None
+            } else if topic_consumer.name.starts_with("/net/") {
+                Some(UnresolvedReason::RemoteNode)
+            } else if !topic_consumer.name.starts_with('/') {
+                Some(UnresolvedReason::RelativePath)
+            } else {
+                None
+            };
+        if let Some(reason) = unbindable {
             return ConsumerResolution {
                 call_id: call_id.clone(),
                 service: own_service.clone(),
                 target: Some(
                     crate::federation::contracts::index::ConsumerTarget::Unresolved {
-                        reason: crate::federation::contracts::model::UnresolvedReason::DynamicTopic,
+                        reason,
                         target_service: None,
                     },
                 ),

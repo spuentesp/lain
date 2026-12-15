@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "get_qnx_ipc_map input",
+  "type": "object",
+  "required": ["snapshot"],
+  "properties": {
+    "api_version": { "type": "integer", "const": 1 },
+    "snapshot": { "type": "string", "description": "live or a prepared snapshot id" },
+    "repo": { "type": "string" },
+    "path_prefix": { "type": "string" },
+    "include_system": { "type": "boolean", "default": false }
+  },
+  "additionalProperties": false
+}

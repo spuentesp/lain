@@ -1,0 +1,27 @@
+=== before
+ls: /dev/sensor: No such file or directory
+ls: /dev/name/local/brake: No such file or directory
+=== namespace
+/dev/name/local/brake  /dev/sensor
+=== clients
+sensor: type=512 value=42
+brake-client exit 0
+brake: type=2 value=7
+telemetry-client exit 0
+=== pidin
+     pid name
+    8198 proc/boot/sensor-resmgr
+	   0       1 r-        0 /dev/null
+	   1       4 rw        0 /dev/ser1
+	   2       4 rw        0 /dev/ser1
+	   0s      1 <procnto>:1
+	   1s      1 MP        0 /dev/sensor
+	   2s      1 <procnto>:1
+     pid Arguments
+    8198 sensor-resmgr
+=== done
+runtime paths: ['/dev/name/local/brake', '/dev/sensor']
+Lain's hubs:   ['/dev/name/local/brake', '/dev/sensor']
+paths that read a wrong value: []
+paths Lain calls Verified:     []
+MATCH

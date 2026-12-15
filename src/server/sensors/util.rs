@@ -47,6 +47,7 @@ pub enum Lang {
     CSharp,
     Ruby,
     Kotlin,
+    C,
 }
 
 /// Map a source-file path's extension to a [`Lang`]. `None` for files
@@ -109,6 +110,7 @@ fn grammar_for(lang: Lang) -> Language {
         Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+        Lang::C => tree_sitter_c::LANGUAGE.into(),
     }
 }
 
@@ -260,7 +262,8 @@ pub(crate) fn django_analysis(root: &Path) -> std::sync::Arc<super::django_orm_s
     analysis
 }
 
-fn read_cached_or_fs(root: &Path, path: &Path) -> Option<String> {
+/// The text of `path`, from the scan cache of `root` when it holds it.
+pub fn read_cached_or_fs(root: &Path, path: &Path) -> Option<String> {
     const MAX_CACHEABLE_BYTES: usize = 2 * 1024 * 1024;
     let cached = WORKSPACE_SCAN_CACHE.with(|cell| {
         let borrow = cell.borrow();
@@ -925,7 +928,19 @@ enum Slot {
 /// surface a Celery match and the joiner would never see a
 /// `scheduled` Topic.
 pub fn walk_idioms(idioms: &[CompiledIdiom], line: &str, line_no: u32) -> Vec<IdiomMatch> {
-    let mut out: Vec<IdiomMatch> = Vec::new();
+    walk_idioms_at(idioms, line, line_no)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
+}
+
+/// [`walk_idioms`], with the byte offset in `line` where each match starts.
+pub fn walk_idioms_at(
+    idioms: &[CompiledIdiom],
+    line: &str,
+    line_no: u32,
+) -> Vec<(usize, IdiomMatch)> {
+    let mut out: Vec<(usize, IdiomMatch)> = Vec::new();
     for idiom in idioms {
         let roles = group_roles(idiom.kind);
         for cap in idiom.regex.captures_iter(line) {
@@ -943,14 +958,16 @@ pub fn walk_idioms(idioms: &[CompiledIdiom], line: &str, line_no: u32) -> Vec<Id
                     }
                 }
             }
-            out.push(IdiomMatch {
+            let start = cap.get(0).map_or(0, |m| m.start());
+            let found = IdiomMatch {
                 framework_id: idiom.id.clone(),
                 kind: idiom.kind,
                 broker: idiom.broker.clone(),
                 literal,
                 identifier,
                 line: line_no,
-            });
+            };
+            out.push((start, found));
         }
     }
     out

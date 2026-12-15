@@ -62,13 +62,18 @@
 
 use crate::error::LainError;
 use crate::federation::contracts::coverage::UnresolvedRecord;
-use crate::federation::contracts::model::{SourceSite, UnresolvedReason};
+use crate::federation::contracts::model::{
+    ContractFact, QnxPayloadFact, QnxServerFact, QnxServerSite, SourceSite, UnresolvedReason,
+};
 use crate::graph::{graph_path, GraphDatabase, SensorOwner};
 use crate::schema::{EdgeProvenance, EdgeType, GraphEdge, GraphNode, NodeType, RepoNamespace};
 use crate::server::sensors::env_sensor::{self, EnvLookup, ScalarBindingIndex};
 use crate::server::sensors::event_wrappers::{self, WrapperDef, WrapperIndex};
 use crate::server::sensors::patterns::Patterns;
-use crate::server::sensors::payload_schema::{parse_avro_schema, parse_json_schema};
+use crate::server::sensors::payload_schema::{
+    parse_avro_schema, parse_c_structs, parse_json_schema,
+};
+use crate::server::sensors::qnx_c;
 use crate::server::sensors::util::{self, Lang};
 use crate::server::sensors::util_tokenize::strip_line_comment;
 use crate::server::sensors::ScanReport;
@@ -119,11 +124,31 @@ struct DetectedSite {
     topic: Option<String>,
     broker: String,
     line: u32,
+    /// Set on the sites of the QNX message-passing idioms.
+    qnx: Option<QnxSite>,
     /// Optional enclosing-symbol name resolved against the graph; only
     /// set when the sensor found one (`Function` / `Method` covering
     /// the line).
     owner_name: Option<String>,
 }
+
+/// What a QNX call does with its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QnxSite {
+    /// `resmgr_attach` or `name_attach`.
+    Register {
+        call: String,
+        directory: bool,
+        default_path: bool,
+    },
+    /// `name_open` or `open`: proves a dependency on the path, not a message.
+    Connect,
+    Send {
+        payload_type: Option<String>,
+    },
+}
+
+const QNX_SEND_IDIOM: &str = "qnx-msgsend";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SiteKind {
@@ -203,6 +228,8 @@ pub fn scan_workspace_event_with_report(
     // share the hub).
     let mut emitted_topic_ids: BTreeSet<String> = BTreeSet::new();
     let mut producer_gaps = ProducerGaps::default();
+    let mut qnx_servers: BTreeMap<String, QnxServerFact> = BTreeMap::new();
+    let mut repo_headers: Option<BTreeSet<String>> = None;
     // The env sensor runs first (phase 0), so its scalar channel is populated.
     let env = env_sensor::scalar_bindings_for(root);
     let phase_started = std::time::Instant::now();
@@ -239,6 +266,16 @@ pub fn scan_workspace_event_with_report(
         let path_str = graph_path(root, &path);
         let t = std::time::Instant::now();
         let mut constants = collect_same_file_constants(&content, ext, &env);
+        let mut headers = Vec::new();
+        if lang == Lang::C {
+            let known = repo_headers.get_or_insert_with(|| headers_of(root));
+            headers = quoted_headers(&content, &path_str, root, known);
+            for (_, text) in &headers {
+                for (name, value) in collect_same_file_constants(text, "h", &env) {
+                    constants.entry(name).or_insert(value);
+                }
+            }
+        }
         let mut gaps = collect_env_gaps(&content, ext, &env);
         stage.constants += t.elapsed();
         if ext == "go" {
@@ -273,8 +310,19 @@ pub fn scan_workspace_event_with_report(
             producer_gaps.record(reason, format!("{path_str}:{line}"));
         }
         let t = std::time::Instant::now();
-        let (nodes, edges) =
+        let (mut nodes, edges) =
             emit_sites(&sites, &path_str, namespace, graph, &mut emitted_topic_ids);
+        if sites.iter().any(|site| site.qnx.is_some()) {
+            annotate_qnx(
+                &sites,
+                &content,
+                &path_str,
+                &headers,
+                namespace,
+                &mut nodes,
+                &mut qnx_servers,
+            );
+        }
         stage.emit += t.elapsed();
         all_nodes.extend(nodes);
         all_edges.extend(edges);
@@ -301,11 +349,34 @@ pub fn scan_workspace_event_with_report(
             })
             .or_insert_with(|| site.path.clone());
     }
+    // A QNX path belongs to its server, not to a client that sorts first.
+    for (id, server) in &qnx_servers {
+        if let Some(path) = server.sites.iter().map(|site| &site.path).min() {
+            hub_paths.insert(id.clone(), path.clone());
+        }
+    }
     for n in &mut all_nodes {
         if n.node_type == NodeType::Topic {
             if let Some(p) = hub_paths.get(&n.id) {
                 n.path = p.clone();
             }
+        }
+    }
+
+    // A path that is only opened here has its server elsewhere. Left with a
+    // `Provider` fact, two clients of one path would bind to each other.
+    for n in &mut all_nodes {
+        if n.node_type != NodeType::Topic || !n.name.starts_with("qnx/") {
+            continue;
+        }
+        match qnx_servers.remove(&n.id) {
+            Some(mut server) => {
+                server.sites.sort();
+                server.includes.sort();
+                server.includes.dedup();
+                n.contract.push(ContractFact::QnxServer(server));
+            }
+            None => n.contract.clear(),
         }
     }
 
@@ -388,8 +459,42 @@ impl ProducerGaps {
 
 // ─── Payload schemas (Avro / JSON Schema → Topic → Schema) ───────────
 
+/// Whether the structs in `root`'s headers can be QNX messages: the code uses
+/// QNX IPC, or there is no C code at all and the headers are shared with
+/// repositories that do. Any other C project's structs are not contracts, and
+/// a large one would add a node for each field of each of them.
+fn may_hold_qnx_messages(root: &Path) -> bool {
+    const QNX_HEADERS: [&str; 5] = [
+        "<sys/neutrino.h>",
+        "<sys/dispatch.h>",
+        "<sys/iofunc.h>",
+        "<sys/resmgr.h>",
+        "<sys/iomsg.h>",
+    ];
+    let extension = |p: &Path| p.extension().and_then(|e| e.to_str().map(str::to_owned));
+    let mut has_sources = false;
+    let mut has_headers = false;
+    for entry in util::walk_workspace(root) {
+        match extension(entry.path()).as_deref() {
+            Some("c" | "cc" | "cpp" | "cxx") => has_sources = true,
+            Some("h") => has_headers = true,
+            _ => {}
+        }
+    }
+    has_headers
+        && (!has_sources
+            || util::scan_files(root, |p| {
+                matches!(
+                    extension(p).as_deref(),
+                    Some("c" | "h" | "cc" | "cpp" | "cxx")
+                )
+                .then_some(())
+            })
+            .any(|(_, content, ())| QNX_HEADERS.iter().any(|h| content.contains(h))))
+}
+
 /// Walk the workspace for payload schema files (`*.avsc`,
-/// `*.schema.json`), parse them with the `payload_schema` parsers, and
+/// `*.schema.json`, and C headers), parse them with the `payload_schema` parsers, and
 /// emit the node set `grpc_provider_sensor.rs:180-250` emits for proto
 /// messages: a `Schema` node carrying `ContractFact::Schema { direction:
 /// Payload }`, one `Field` child per parsed field carrying
@@ -407,7 +512,7 @@ impl ProducerGaps {
 /// previous scan's `Topic` nodes are retracted in that same call —
 /// binding to one would mint an edge toward a stale id.
 ///
-/// Ownership: `derive_owner` routes `.avsc` / `*.schema.json`
+/// Ownership: `derive_owner` routes `.avsc` / `*.schema.json` / `.h`
 /// `Schema`/`Field` nodes to `SensorOwner::EventSensor`, so these
 /// nodes are retracted with the rest of this sensor's output and every
 /// `ContractFact` here stays single-owner (`sensors/AGENTS.md`).
@@ -420,88 +525,67 @@ fn scan_payload_schemas(
     use crate::federation::contracts::model::{ContractFact as CF, Direction};
     use std::ffi::OsStr;
 
+    let with_c_structs = may_hold_qnx_messages(root);
     let is_payload_file = |p: &Path| {
         let is_avsc = p.extension() == Some(OsStr::new("avsc"));
+        let is_header = with_c_structs && p.extension() == Some(OsStr::new("h"));
         let is_schema_json = p
             .file_name()
             .is_some_and(|n| n.to_string_lossy().ends_with(".schema.json"));
-        (is_avsc || is_schema_json).then_some(())
+        (is_avsc || is_schema_json || is_header).then_some(())
     };
 
     let mut minted = 0;
     for (path, content, ()) in util::scan_files(root, is_payload_file) {
         let parsed = if path.extension() == Some(OsStr::new("avsc")) {
-            parse_avro_schema(&content)
+            parse_avro_schema(&content).into_iter().collect::<Vec<_>>()
+        } else if path.extension() == Some(OsStr::new("h")) {
+            parse_c_structs(&content)
         } else {
-            parse_json_schema(&content)
+            parse_json_schema(&content).into_iter().collect::<Vec<_>>()
         };
-        let Some(ps) = parsed else { continue };
-
-        let path_str = graph_path(root, &path);
-        let line = ps.fields.first().map_or(1, |f| f.line);
-        let schema_id = GraphNode::generate_id(
-            &NodeType::Schema,
-            &path_str,
-            &ps.name,
-            Some(line),
-            namespace,
-        );
-        let mut schema_node = GraphNode::new(NodeType::Schema, ps.name.clone(), path_str.clone());
-        schema_node.id = schema_id.clone();
-        schema_node.line_start = Some(line);
-        schema_node.line_end = Some(line);
-        schema_node.contract = vec![CF::Schema {
-            direction: Direction::Payload,
-        }];
-        nodes.push(schema_node);
-
-        for f in &ps.fields {
-            let field_name = f.path.to_string();
-            let field_id = GraphNode::generate_id(
-                &NodeType::Field,
+        for ps in parsed {
+            let path_str = graph_path(root, &path);
+            let line = ps.fields.first().map_or(1, |f| f.line);
+            let schema_id = GraphNode::generate_id(
+                &NodeType::Schema,
                 &path_str,
-                &field_name,
-                Some(f.line),
+                &ps.name,
+                Some(line),
                 namespace,
             );
-            let mut field_node = GraphNode::new(NodeType::Field, field_name, path_str.clone());
-            field_node.id = field_id.clone();
-            field_node.line_start = Some(f.line);
-            field_node.line_end = Some(f.line);
-            field_node.contract = vec![CF::Field(f.meta.clone())];
-            nodes.push(field_node);
-            edges.push(GraphEdge {
-                edge_type: EdgeType::HasField,
-                source_id: schema_id.clone(),
-                target_id: field_id,
-                weight: Some(1.0),
-                cross_repo: false,
-                provenance: Some(EdgeProvenance::Static {
-                    source: crate::schema::StaticSource::Regex,
-                }),
-                site: None,
-                detail: None,
-            });
-        }
+            let mut schema_node =
+                GraphNode::new(NodeType::Schema, ps.name.clone(), path_str.clone());
+            schema_node.id = schema_id.clone();
+            schema_node.line_start = Some(line);
+            schema_node.line_end = Some(line);
+            schema_node.contract = vec![CF::Schema {
+                direction: Direction::Payload,
+            }];
+            if let Some(layout) = ps.c_layout {
+                schema_node.contract.push(CF::QnxStruct(layout));
+            }
+            nodes.push(schema_node);
 
-        if let Some(topic_name) = &ps.topic {
-            let topic_label = format!("{DEFAULT_BROKER}/{topic_name}");
-            // One hub per (broker, topic) per repo (`TOPIC_ANCHOR`), so
-            // this is a single `PayloadSchema` edge — the fan-out over
-            // per-site nodes is gone. The lookup reads the pending
-            // batch (not the graph) because a previous scan's `Topic`
-            // nodes are retracted in the same `replace_sensor_output`
-            // call — binding to one would mint an edge toward a stale
-            // id. Both endpoints are in this batch, so no edge dangles.
-            if let Some(topic_id) = nodes
-                .iter()
-                .find(|n| n.node_type == NodeType::Topic && n.name == topic_label)
-                .map(|n| n.id.clone())
-            {
+            for f in &ps.fields {
+                let field_name = f.path.to_string();
+                let field_id = GraphNode::generate_id(
+                    &NodeType::Field,
+                    &path_str,
+                    &field_name,
+                    Some(f.line),
+                    namespace,
+                );
+                let mut field_node = GraphNode::new(NodeType::Field, field_name, path_str.clone());
+                field_node.id = field_id.clone();
+                field_node.line_start = Some(f.line);
+                field_node.line_end = Some(f.line);
+                field_node.contract = vec![CF::Field(f.meta.clone())];
+                nodes.push(field_node);
                 edges.push(GraphEdge {
-                    edge_type: EdgeType::PayloadSchema,
-                    source_id: topic_id,
-                    target_id: schema_id.clone(),
+                    edge_type: EdgeType::HasField,
+                    source_id: schema_id.clone(),
+                    target_id: field_id,
                     weight: Some(1.0),
                     cross_repo: false,
                     provenance: Some(EdgeProvenance::Static {
@@ -511,8 +595,37 @@ fn scan_payload_schemas(
                     detail: None,
                 });
             }
+
+            if let Some(topic_name) = &ps.topic {
+                let topic_label = format!("{DEFAULT_BROKER}/{topic_name}");
+                // One hub per (broker, topic) per repo (`TOPIC_ANCHOR`), so
+                // this is a single `PayloadSchema` edge — the fan-out over
+                // per-site nodes is gone. The lookup reads the pending
+                // batch (not the graph) because a previous scan's `Topic`
+                // nodes are retracted in the same `replace_sensor_output`
+                // call — binding to one would mint an edge toward a stale
+                // id. Both endpoints are in this batch, so no edge dangles.
+                if let Some(topic_id) = nodes
+                    .iter()
+                    .find(|n| n.node_type == NodeType::Topic && n.name == topic_label)
+                    .map(|n| n.id.clone())
+                {
+                    edges.push(GraphEdge {
+                        edge_type: EdgeType::PayloadSchema,
+                        source_id: topic_id,
+                        target_id: schema_id.clone(),
+                        weight: Some(1.0),
+                        cross_repo: false,
+                        provenance: Some(EdgeProvenance::Static {
+                            source: crate::schema::StaticSource::Regex,
+                        }),
+                        site: None,
+                        detail: None,
+                    });
+                }
+            }
+            minted += 1;
         }
-        minted += 1;
     }
     minted
 }
@@ -529,8 +642,42 @@ fn collect_same_file_constants(
     env: &ScalarBindingIndex,
 ) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
+    // C macros by name. `None` is a value that is not one string literal, or
+    // that depends on the branch of an `#ifdef`.
+    let mut macros: BTreeMap<String, Option<String>> = BTreeMap::new();
     for line in content.lines() {
         let trimmed = line.trim_start();
+        if ext == "c" || ext == "h" {
+            if let Some(definition) = trimmed.strip_prefix("#define ") {
+                let mut parts = definition.trim_start().splitn(2, char::is_whitespace);
+                if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                    let value = whole_literal(value);
+                    macros
+                        .entry(name.to_owned())
+                        .and_modify(|known| {
+                            if *known != value {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(value);
+                }
+            }
+            if trimmed.starts_with("static const char") {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    let name = lhs
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("")
+                        .trim_start_matches('*');
+                    let name = name.split('[').next().unwrap_or(name);
+                    if let Some(value) = whole_literal(rhs) {
+                        if !name.is_empty() {
+                            out.insert(name.to_owned(), value);
+                        }
+                    }
+                }
+            }
+        }
         if trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
         }
@@ -554,7 +701,96 @@ fn collect_same_file_constants(
         };
         out.insert(name, value);
     }
+    out.extend(
+        macros
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
     out
+}
+
+/// The string `value` spells when one literal is all there is: `"/dev/" NAME`
+/// is another path than `/dev/`.
+fn whole_literal(value: &str) -> Option<String> {
+    let literal = extract_string_literal(value.trim())?;
+    let (_, rest) = value.split_once(&format!("\"{literal}\""))?;
+    let rest = rest.trim_start();
+    (rest.is_empty() || rest.starts_with([';', '/'])).then_some(literal)
+}
+
+/// Whether the path `m` read is a whole argument of `call`. The pattern stops
+/// at the first literal or name of `"/dev/" NAME` and `paths[i]`.
+fn is_whole_argument(m: &util::IdiomMatch, call: &str) -> bool {
+    let quoted = m.literal.as_ref().map(|literal| format!("\"{literal}\""));
+    let Some(spelled) = quoted.as_deref().or(m.identifier.as_deref()) else {
+        return false;
+    };
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    call.match_indices(spelled).any(|(at, _)| {
+        !(quoted.is_none() && call[..at].ends_with(in_word))
+            && call[at + spelled.len()..]
+                .trim_start()
+                .starts_with([',', ')'])
+    })
+}
+
+/// Every C header of the repository, by graph path.
+fn headers_of(root: &Path) -> BTreeSet<String> {
+    util::walk_workspace(root)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "h"))
+        .map(|entry| graph_path(root, entry.path()))
+        .collect()
+}
+
+/// The repository's headers that the file at `path` includes with quotes, one
+/// level deep, as `(graph path, text)`. A header next to the file comes first,
+/// as in the compiler. The include directories are in a makefile this does not
+/// read, so otherwise the header must be the only one the name fits.
+fn quoted_headers(
+    content: &str,
+    path: &str,
+    root: &Path,
+    known: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    qnx_c::quoted_includes(content)
+        .filter_map(|include| {
+            let beside = without_dot_segments(&format!("{dir}/{include}"));
+            let header = known.get(beside.trim_start_matches('/')).or_else(|| {
+                let mut fits = known.iter().filter(|h| qnx_c::names_header(&include, h));
+                fits.next().filter(|_| fits.next().is_none())
+            })?;
+            let text = util::read_cached_or_fs(root, &root.join(header))?;
+            Some((header.clone(), text))
+        })
+        .collect()
+}
+
+/// `src/../include/a.h` is the file the graph knows as `include/a.h`.
+fn without_dot_segments(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// The header that declares each struct. This lets the join tell a client's
+/// own copy from the provider's definition.
+fn header_payload_types(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut types = BTreeMap::new();
+    for (path, text) in headers {
+        for schema in parse_c_structs(text) {
+            types.entry(schema.name).or_insert_with(|| path.clone());
+        }
+    }
+    types
 }
 
 /// The directory a file sits in, relative to the workspace root. Go packages
@@ -823,22 +1059,54 @@ fn detect_sites(
     let producers = applicable(producers, content);
     let consumers = applicable(consumers, content);
     let lang = ext_to_lang(ext);
+    // A C call often spans lines, so its patterns read to the end of the call.
+    let is_c = lang == Some(Lang::C);
+    let c_source = is_c.then(|| qnx_c::without_comments(content));
+    let content = c_source.as_deref().unwrap_or(content);
     let lines: Vec<&str> = content.lines().collect();
+    // File-scope path variables that the code can set to another path.
+    let replaced = is_c.then(|| qnx_c::assigned_at_file_scope(content));
+    let is_replaced = |m: &util::IdiomMatch| {
+        m.identifier
+            .as_ref()
+            .zip(replaced.as_ref())
+            .is_some_and(|(name, replaced)| replaced.contains(name))
+    };
+    // Connects to a path outside `/dev`, which is a file unless it gets messages.
+    let mut maybe_files: BTreeSet<u32> = BTreeSet::new();
     for (idx, raw) in lines.iter().enumerate() {
         let line_num = idx as u32 + 1;
+        let call = is_c.then(|| qnx_c::call_text(&lines, idx));
+        let first_line_end = if is_c { raw.len() } else { usize::MAX };
         // Strip line comments. Without this, a commented-out
         // `producer.send({ topic: 'foo' })` would still match the
         // regex and emit a phantom Topic.
-        let line = strip_line_comment(raw);
+        let line = match &call {
+            Some(call) => call.as_str(),
+            None => strip_line_comment(raw),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        for m in util::walk_idioms(&producers, line, line_num) {
+        for (m, line) in idiom_calls(&producers, line, line_num, first_line_end) {
+            let mut resolved = resolve_idiom_capture(&m, constants);
+            // A server usually keeps its path in a variable that an option can
+            // replace. The path it starts with is its documented default.
+            let is_qnx = m.broker.as_deref() == Some("qnx");
+            let mut default_path = is_qnx && resolved.is_some() && is_replaced(&m);
+            if is_qnx && !is_whole_argument(&m, line) {
+                resolved = None;
+            } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
+                if let Some((path, can_change)) = qnx_c::local_string(content, name, line_num) {
+                    resolved = Some(path);
+                    default_path = can_change;
+                }
+            }
             // A producer whose topic cannot be resolved stays a `topic: None`
             // site: `emit_sites` drops it (no hub to anchor on). The scan counts
             // it into the coverage report, under the reason its identifier earns.
-            let topic = resolve_idiom_capture(&m, constants);
+            let topic = resolved.map(|name| canonical_qnx_topic(&m, &name, line));
             if topic.is_none() {
                 unresolved_producers.push((line_num, m.identifier.clone()));
             }
@@ -847,6 +1115,15 @@ fn detect_sites(
                 topic,
                 broker: broker_for(&m).into(),
                 line: line_num,
+                qnx: (m.broker.as_deref() == Some("qnx")).then(|| QnxSite::Register {
+                    call: line[..line.find('(').unwrap_or(0)]
+                        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    directory: line.contains("_RESMGR_FLAG_DIR"),
+                    default_path,
+                }),
                 owner_name: None,
             });
         }
@@ -859,17 +1136,39 @@ fn detect_sites(
                     topic: Some(topic),
                     broker,
                     line: line_num,
+                    qnx: None,
                     owner_name: None,
                 });
             }
         }
-        for m in util::walk_idioms(&consumers, line, line_num) {
-            match resolve_idiom_capture(&m, constants) {
+        for (m, line) in idiom_calls(&consumers, line, line_num, first_line_end) {
+            if m.framework_id == QNX_SEND_IDIOM {
+                continue;
+            }
+            let mut resolved = resolve_idiom_capture(&m, constants);
+            // Unlike a server's default, a path the client may replace before
+            // it connects is not known.
+            let is_qnx = m.broker.as_deref() == Some("qnx");
+            if is_qnx && (!is_whole_argument(&m, line) || is_replaced(&m)) {
+                resolved = None;
+            } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
+                resolved = qnx_c::local_string(content, name, line_num)
+                    .and_then(|(path, can_change)| (!can_change).then_some(path));
+            }
+            if m.framework_id == "qnx-open-dev"
+                && resolved
+                    .as_deref()
+                    .is_some_and(|path| !is_namespace_path(path))
+            {
+                maybe_files.insert(line_num);
+            }
+            match resolved {
                 Some(value) => out.push(DetectedSite {
                     kind: SiteKind::Consumes,
-                    topic: Some(value),
+                    topic: Some(canonical_qnx_topic(&m, &value, line)),
                     broker: broker_for(&m).into(),
                     line: line_num,
+                    qnx: (m.broker.as_deref() == Some("qnx")).then_some(QnxSite::Connect),
                     owner_name: None,
                 }),
                 None => {
@@ -891,6 +1190,7 @@ fn detect_sites(
                         topic: None,
                         broker: broker_for(&m).into(),
                         line: line_num,
+                        qnx: (m.broker.as_deref() == Some("qnx")).then_some(QnxSite::Connect),
                         owner_name: None,
                     });
                 }
@@ -906,11 +1206,135 @@ fn detect_sites(
                 topic,
                 broker,
                 line: line_num,
+                qnx: None,
                 owner_name,
             });
         }
     }
+    if is_c {
+        let sent_on = append_qnx_send_sites(content, &consumers, &mut out);
+        out.retain(|site| {
+            site.qnx != Some(QnxSite::Connect)
+                || !maybe_files.contains(&site.line)
+                || sent_on.contains(&site.line)
+                || site.topic.as_deref().is_none_or(is_namespace_path)
+        });
+    }
     out
+}
+
+/// Add the `MsgSend*` sites. A send belongs to the path of the connection
+/// `qnx_c` ties it to; any other send has an unknown path. Returns the lines of
+/// the connections that messages are sent on.
+fn append_qnx_send_sites(
+    content: &str,
+    consumers: &[util::CompiledIdiom],
+    sites: &mut Vec<DetectedSite>,
+) -> BTreeSet<u32> {
+    let mut sent_on = BTreeSet::new();
+    // Two connections on one line cannot be told apart by it.
+    let mut paths: BTreeMap<u32, Option<String>> = BTreeMap::new();
+    for site in sites
+        .iter()
+        .filter(|site| site.qnx == Some(QnxSite::Connect))
+    {
+        paths
+            .entry(site.line)
+            .and_modify(|path| {
+                if *path != site.topic {
+                    *path = None;
+                }
+            })
+            .or_insert_with(|| site.topic.clone());
+    }
+    let is_send = |name: &str| {
+        util::walk_idioms(consumers, &format!("{name}(_"), 0)
+            .iter()
+            .any(|m| m.framework_id == QNX_SEND_IDIOM)
+    };
+    for call in qnx_c::send_calls(content, &is_send, &|line| paths.contains_key(&line)) {
+        sent_on.extend(call.connect_lines.iter().copied());
+        let mut connected = call.connect_lines.iter().map(|line| &paths[line]);
+        let path = connected.next().cloned().flatten();
+        let one_path = connected.all(|other| *other == path);
+        sites.push(DetectedSite {
+            kind: SiteKind::Consumes,
+            topic: path.filter(|_| one_path),
+            broker: "qnx".to_owned(),
+            line: call.line,
+            qnx: Some(QnxSite::Send {
+                payload_type: call.payload_type,
+            }),
+            owner_name: None,
+        });
+    }
+    sent_on
+}
+
+/// The idiom matches that start before `end`, each with the text from the
+/// match on: what follows a call on its line is not part of an earlier one.
+fn idiom_calls<'l>(
+    idioms: &[util::CompiledIdiom],
+    line: &'l str,
+    line_num: u32,
+    end: usize,
+) -> Vec<(util::IdiomMatch, &'l str)> {
+    util::walk_idioms_at(idioms, line, line_num)
+        .into_iter()
+        .filter(|(start, _)| *start < end)
+        .map(|(start, m)| {
+            // Only the QNX rules read the text, and they want one call.
+            let text = if m.broker.as_deref() == Some("qnx") {
+                qnx_c::first_call(&line[start..])
+            } else {
+                line
+            };
+            (m, text)
+        })
+        .collect()
+}
+
+/// Whether an `open` path can name a resource manager. A relative path may,
+/// so it is kept and reported as unresolved. Other absolute paths are files.
+fn is_namespace_path(path: &str) -> bool {
+    let local = path
+        .strip_prefix("/net/")
+        .and_then(|rest| rest.find('/').map(|at| &rest[at..]))
+        .unwrap_or(path);
+    local.starts_with("/dev/") || !path.starts_with('/')
+}
+
+fn canonical_qnx_topic(m: &util::IdiomMatch, value: &str, line: &str) -> String {
+    if m.broker.as_deref() != Some("qnx") {
+        return value.to_owned();
+    }
+    if matches!(m.framework_id.as_str(), "qnx-name-attach" | "qnx-name-open") {
+        let global =
+            line.contains("NAME_FLAG_ATTACH_GLOBAL") || line.contains("NAME_FLAG_OPEN_GLOBAL");
+        return format!(
+            "/dev/name/{}/{value}",
+            if global { "global" } else { "local" }
+        );
+    }
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_slash = false;
+    for character in value.chars() {
+        if character == '/' {
+            if !previous_slash {
+                normalized.push(character);
+            }
+            previous_slash = true;
+        } else {
+            normalized.push(character);
+            previous_slash = false;
+        }
+    }
+    if normalized.len() > 1 {
+        while normalized.ends_with('/') {
+            normalized.pop();
+        }
+    }
+    normalized
 }
 
 /// The idioms that apply to a file. An entry with `requires` applies only to
@@ -919,7 +1343,10 @@ fn detect_sites(
 fn applicable(idioms: &[util::CompiledIdiom], content: &str) -> Vec<util::CompiledIdiom> {
     idioms
         .iter()
-        .filter(|i| i.requires.as_deref().is_none_or(|r| content.contains(r)))
+        .filter(|i| {
+            let any = |r: &str| r.split('|').any(|marker| content.contains(marker));
+            i.requires.as_deref().is_none_or(any)
+        })
         .cloned()
         .collect()
 }
@@ -1007,6 +1434,7 @@ fn ext_to_lang(ext: &str) -> Option<Lang> {
         "go" => Some(Lang::Go),
         "rb" => Some(Lang::Ruby),
         "java" => Some(Lang::Java),
+        "c" | "h" => Some(Lang::C),
         _ => None,
     }
 }
@@ -1361,6 +1789,12 @@ fn emit_sites(
         let fact = is_subscription.then(|| {
             let kind = match site.kind {
                 SiteKind::Scheduled => TopicConsumerKind::Scheduled,
+                SiteKind::Consumes if site.qnx == Some(QnxSite::Connect) => {
+                    TopicConsumerKind::QnxConnect
+                }
+                SiteKind::Consumes if matches!(site.qnx, Some(QnxSite::Send { .. })) => {
+                    TopicConsumerKind::QnxSend
+                }
                 _ => TopicConsumerKind::Subscription,
             };
             CF::TopicConsumer(TopicConsumerFact {
@@ -1396,6 +1830,64 @@ fn emit_sites(
     (nodes, edges)
 }
 
+/// Record what only the whole file shows: the payload type of each send, on
+/// its site node, and the registrations, per hub id in `servers`.
+fn annotate_qnx(
+    sites: &[DetectedSite],
+    content: &str,
+    path_str: &str,
+    headers: &[(String, String)],
+    namespace: &RepoNamespace,
+    nodes: &mut [GraphNode],
+    servers: &mut BTreeMap<String, QnxServerFact>,
+) {
+    let includes = qnx_c::includes(content);
+    let headers = header_payload_types(headers);
+    for site in sites {
+        let Some(topic) = &site.topic else { continue };
+        match &site.qnx {
+            Some(QnxSite::Register {
+                call,
+                directory,
+                default_path,
+            }) => {
+                let hub = GraphNode::generate_id(
+                    &NodeType::Topic,
+                    TOPIC_ANCHOR,
+                    &format!("{}/{topic}", site.broker),
+                    None,
+                    namespace,
+                );
+                let server = servers.entry(hub).or_default();
+                server.sites.push(QnxServerSite {
+                    path: path_str.to_owned(),
+                    line: site.line,
+                    call: call.clone(),
+                    directory: *directory,
+                    default_path: *default_path,
+                });
+                server.includes.extend(includes.iter().cloned());
+            }
+            Some(QnxSite::Send {
+                payload_type: Some(type_name),
+            }) => {
+                let name = format!("{}{path_str}:{}", util::TOPIC_READ_PREFIX, site.line);
+                let Some(node) = nodes.iter_mut().find(|node| node.name == name) else {
+                    continue;
+                };
+                node.contract.push(ContractFact::QnxPayload(QnxPayloadFact {
+                    broker: site.broker.clone(),
+                    topic: topic.clone(),
+                    type_name: type_name.clone(),
+                    header: headers.get(type_name).cloned(),
+                    includes: includes.clone(),
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1417,6 +1909,471 @@ mod tests {
         "",
     ];
     const GATE_EXTS: &[&str] = &["py", "ts", "js", "go", "java", "rb", "kt", "cs", "rs"];
+
+    #[test]
+    fn qnx_c_registration_and_open_share_exact_path_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sensor_paths.h"),
+            "#define SENSOR_PATH \"/dev//sensor/\"\ntypedef struct { int type; char value[8]; } sensor_msg_t;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("sensor.c"),
+            "#include <sys/neutrino.h>\n#include \"sensor_paths.h\"\nvoid start(void) {\n resmgr_attach(dpp, NULL, SENSOR_PATH, 0, 0, NULL, NULL, NULL);\n sensor_msg_t msg;\n int fd = open(\"/dev/sensor\", 0);\n MsgSend(fd, &msg, sizeof(msg), NULL, 0);\n}\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        let namespace = RepoNamespace::for_test();
+        scan_workspace_event(&graph, dir.path(), &namespace).unwrap();
+        let hub = graph
+            .get_all_nodes()
+            .into_iter()
+            .find(|node| node.node_type == NodeType::Topic && node.name == "qnx//dev/sensor")
+            .expect("canonical QNX path hub");
+        let edges = graph.all_edges();
+        assert!(edges
+            .iter()
+            .any(|edge| edge.edge_type == EdgeType::Produces && edge.target_id == hub.id));
+        assert!(edges
+            .iter()
+            .any(|edge| edge.edge_type == EdgeType::Consumes && edge.target_id == hub.id));
+        assert_eq!(
+            edges
+                .iter()
+                .filter(|edge| edge.edge_type == EdgeType::Consumes && edge.target_id == hub.id)
+                .count(),
+            2,
+            "connection and send must be separate consumer sites"
+        );
+        let consumer_kinds: Vec<_> = graph
+            .get_all_nodes()
+            .into_iter()
+            .flat_map(|node| node.contract)
+            .filter_map(|fact| match fact {
+                ContractFact::TopicConsumer(consumer) => Some(consumer.kind),
+                _ => None,
+            })
+            .collect();
+        use crate::federation::contracts::model::TopicConsumerKind;
+        assert!(consumer_kinds.contains(&TopicConsumerKind::QnxConnect));
+        assert!(consumer_kinds.contains(&TopicConsumerKind::QnxSend));
+        assert!(graph.get_all_nodes().iter().any(|node| {
+            node.contract.iter().any(|fact| {
+                matches!(
+                    fact,
+                    ContractFact::QnxPayload(payload)
+                        if payload.type_name == "sensor_msg_t"
+                            && payload.topic == "/dev/sensor"
+                            && payload.header.as_deref() == Some("sensor_paths.h")
+                )
+            })
+        }));
+        let fields: Vec<_> = graph
+            .get_all_nodes()
+            .into_iter()
+            .filter(|node| {
+                node.node_type == NodeType::Field && node.path.ends_with("sensor_paths.h")
+            })
+            .map(|node| node.name)
+            .collect();
+        assert_eq!(fields, vec!["type", "value"]);
+    }
+
+    #[test]
+    fn qnx_name_service_paths_use_local_and_global_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("names.c"),
+            "void start(void) {\n name_attach(NULL, \"brake\", 0);\n name_open(\"brake\", NAME_FLAG_OPEN_GLOBAL);\n}\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        let namespace = RepoNamespace::for_test();
+        scan_workspace_event(&graph, dir.path(), &namespace).unwrap();
+        let hubs: Vec<_> = graph
+            .get_all_nodes()
+            .into_iter()
+            .filter(|node| node.node_type == NodeType::Topic)
+            .map(|node| node.name)
+            .collect();
+        assert!(
+            hubs.contains(&"qnx//dev/name/local/brake".to_owned()),
+            "{hubs:?}"
+        );
+        assert!(
+            hubs.contains(&"qnx//dev/name/global/brake".to_owned()),
+            "{hubs:?}"
+        );
+    }
+
+    #[test]
+    fn qnx_path_that_is_only_opened_here_has_no_server_here() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("client.c"),
+            "#include <sys/neutrino.h>\nvoid f(void) { int fd = open(\"/dev/sensor\", 0); }\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let hub = graph
+            .get_all_nodes()
+            .into_iter()
+            .find(|node| node.node_type == NodeType::Topic)
+            .unwrap();
+        assert!(hub.contract.is_empty(), "{:?}", hub.contract);
+    }
+
+    #[test]
+    fn c_structs_are_contracts_only_where_qnx_code_can_use_them() {
+        let schemas = |source: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("msg.h"),
+                "typedef struct { int a; } msg_t;\n",
+            )
+            .unwrap();
+            if let Some(source) = source {
+                std::fs::write(dir.path().join("main.c"), source).unwrap();
+            }
+            let graph = empty_db();
+            scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+            graph
+                .get_all_nodes()
+                .iter()
+                .filter(|node| node.node_type == NodeType::Schema)
+                .count()
+        };
+        assert_eq!(schemas(Some("#include <sys/dispatch.h>\n")), 1);
+        assert_eq!(schemas(None), 1, "a header-only repository shares messages");
+        assert_eq!(schemas(Some("#include <stdio.h>\n")), 0);
+    }
+
+    /// The topic names after scanning a client that opens `SENSOR_PATH`, with
+    /// `files` beside it. The repository is `repo/` inside a larger directory.
+    fn topics_with(include: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "#include <sys/neutrino.h>\n#include \"{include}\"\nvoid f(void) {{ open(SENSOR_PATH, 0); }}\n"
+        );
+        for (path, text) in files.iter().chain(&[("repo/src/main.c", source.as_str())]) {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let graph = empty_db();
+        scan_workspace_event(&graph, &dir.path().join("repo"), &RepoNamespace::for_test()).unwrap();
+        graph
+            .get_all_nodes()
+            .into_iter()
+            .filter(|node| node.node_type == NodeType::Topic)
+            .map(|node| node.name)
+            .collect()
+    }
+
+    /// Projects pass `-Iinclude`, so the header is not next to the source.
+    #[test]
+    fn a_quoted_header_is_found_in_the_repositorys_include_directory() {
+        let a = "#define SENSOR_PATH \"/dev/a\"\n";
+        let b = "#define SENSOR_PATH \"/dev/b\"\n";
+        assert_eq!(
+            topics_with("paths.h", &[("repo/include/paths.h", a)]),
+            ["qnx//dev/a"]
+        );
+        assert_eq!(
+            topics_with(
+                "paths.h",
+                &[("repo/include/paths.h", a), ("repo/src/paths.h", b)]
+            ),
+            ["qnx//dev/b"],
+            "the directory of the source comes first"
+        );
+        assert!(
+            topics_with("paths.h", &[("repo/x/paths.h", a), ("repo/y/paths.h", b)]).is_empty(),
+            "which one the build uses is unknown"
+        );
+    }
+
+    #[test]
+    fn an_include_is_not_followed_out_of_the_repository() {
+        let secret = "#define SENSOR_PATH \"/dev/secret\"\n";
+        assert!(topics_with("../../outside.h", &[("outside.h", secret)]).is_empty());
+    }
+
+    /// `open` is ordinary file I/O in a program that makes no QNX kernel calls.
+    #[test]
+    fn open_outside_qnx_code_is_not_an_ipc_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("linux.c"),
+            "#include <fcntl.h>\nvoid f(char *p) { open(p, 0); open(\"/dev/null\", 0); }\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        assert!(graph.get_all_nodes().is_empty());
+    }
+
+    #[test]
+    fn qnx_registration_records_each_call_and_the_headers_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.c"),
+            "#include \"msg.h\"\n/* name_attach(NULL, \"old\", 0); */\nvoid f(void) {\n  if (resmgr_attach(dpp,\n        &attr,\n        \"/dev/a\", 0, 0, 0, 0, 0) == -1) return;\n  name_attach(NULL, \"b\", 0); name_attach(NULL, \"c\", NAME_FLAG_ATTACH_GLOBAL);\n}\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let mut servers: Vec<_> = graph
+            .get_all_nodes()
+            .into_iter()
+            .flat_map(|node| {
+                let name = node.name;
+                node.contract
+                    .into_iter()
+                    .filter_map(move |fact| match fact {
+                        ContractFact::QnxServer(s) => Some((name.clone(), s)),
+                        _ => None,
+                    })
+            })
+            .map(|(name, s)| (name, s.sites[0].line, s.sites[0].call.clone(), s.includes))
+            .collect();
+        servers.sort();
+        let includes = vec!["msg.h".to_owned()];
+        assert_eq!(
+            servers,
+            [
+                (
+                    "qnx//dev/a".to_owned(),
+                    4,
+                    "resmgr_attach".to_owned(),
+                    includes.clone()
+                ),
+                (
+                    "qnx//dev/name/global/c".to_owned(),
+                    7,
+                    "name_attach".to_owned(),
+                    includes.clone()
+                ),
+                (
+                    "qnx//dev/name/local/b".to_owned(),
+                    7,
+                    "name_attach".to_owned(),
+                    includes
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn qnx_runtime_built_client_path_is_unresolved_without_a_hub() {
+        use crate::federation::contracts::model::{ContractFact, TopicConsumerFact};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("client.c"),
+            "#include <sys/neutrino.h>\nint connect_path(const char *path) { return open(path, 0); }\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        assert!(graph
+            .get_all_nodes()
+            .iter()
+            .all(|node| node.node_type != NodeType::Topic));
+        assert!(graph.get_all_nodes().iter().any(|node| {
+            node.contract.iter().any(|fact| matches!(
+                fact,
+                ContractFact::TopicConsumer(TopicConsumerFact { broker, name, .. })
+                    if broker == "qnx" && name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL
+            ))
+        }));
+    }
+
+    #[test]
+    fn qnx_open_constant_for_regular_file_is_not_an_ipc_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("client.c"),
+            "#include <sys/neutrino.h>\n#define CONFIG_PATH \"/etc/device.conf\"\nvoid read_config(void) { int fd = open(CONFIG_PATH, 0); }\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        assert!(graph
+            .get_all_nodes()
+            .iter()
+            .all(|node| node.node_type != NodeType::Topic));
+        assert!(!graph.get_all_nodes().iter().any(|node| {
+            node.contract.iter().any(|fact| {
+                matches!(
+                    fact,
+                    ContractFact::TopicConsumer(consumer) if consumer.broker == "qnx"
+                )
+            })
+        }));
+    }
+
+    #[test]
+    fn qnx_send_on_untracked_coid_is_kept_as_dynamic_consumer() {
+        use crate::federation::contracts::model::TopicConsumerFact;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("client.c"),
+            "#include <sys/neutrino.h>\nvoid send_message(int coid) { MsgSend(coid, NULL, 0, NULL, 0); }\n",
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        assert!(graph
+            .get_all_nodes()
+            .iter()
+            .all(|node| node.node_type != NodeType::Topic));
+        assert!(graph.get_all_nodes().iter().any(|node| {
+            node.contract.iter().any(|fact| matches!(
+                fact,
+                ContractFact::TopicConsumer(TopicConsumerFact { broker, name, kind })
+                    if broker == "qnx"
+                        && name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL
+                        && kind == &crate::federation::contracts::model::TopicConsumerKind::QnxSend
+            ))
+        }));
+    }
+
+    /// Every QNX client site of `source`, as `line kind path` (`?` when the
+    /// path is unknown), and every server path, with `*` for a default.
+    fn qnx_sites(source: &str) -> (Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.c"),
+            format!("#include <sys/neutrino.h>\n{source}"),
+        )
+        .unwrap();
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let (mut clients, mut servers) = (Vec::new(), Vec::new());
+        for node in graph.get_all_nodes() {
+            for fact in &node.contract {
+                match fact {
+                    ContractFact::TopicConsumer(c) => {
+                        let dynamic =
+                            c.name == crate::server::sensors::util::TOPIC_DYNAMIC_SENTINEL;
+                        let path = if dynamic { "?" } else { c.name.as_str() };
+                        let line = node.line_start.unwrap_or_default();
+                        clients.push(format!("{line} {:?} {path}", c.kind));
+                    }
+                    ContractFact::QnxServer(s) => servers.extend(s.sites.iter().map(|site| {
+                        let star = if site.default_path { "*" } else { "" };
+                        format!("{}{star}", node.name.trim_start_matches("qnx/"))
+                    })),
+                    _ => {}
+                }
+            }
+        }
+        clients.sort();
+        servers.sort();
+        (clients, servers)
+    }
+
+    #[test]
+    fn a_path_glued_from_parts_is_not_its_first_part() {
+        let (clients, servers) = qnx_sites(
+            "#define NAME \"gpio\"\n#define PATH \"/dev/\" NAME\nvoid f(void) {\n open(\"/dev/\" NAME, 0);\n open(PATH, 0);\n open(\"/dev/a\" \"b\", 0);\n resmgr_attach(d, 0, \"/dev/\" NAME, 0, 0, 0, 0, 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["5 QnxConnect ?", "6 QnxConnect ?", "7 QnxConnect ?"]
+        );
+        assert!(servers.is_empty(), "{servers:?}");
+    }
+
+    #[test]
+    fn a_file_scope_path_the_code_can_replace_is_only_a_default() {
+        let file = |other: &str| {
+            qnx_sites(&format!(
+                "static const char *path = \"/dev/a\";\nvoid f(void) {{\n open(path, 0);\n resmgr_attach(d, 0, path, 0, 0, 0, 0, 0);\n}}\n{other}\n"
+            ))
+        };
+        let known = (
+            vec!["4 QnxConnect /dev/a".to_owned()],
+            vec!["/dev/a".to_owned()],
+        );
+        assert_eq!(file(""), known);
+        assert_eq!(
+            file("void g(void) { const char *path; path = other(); }"),
+            known,
+            "a local variable of the same name is another one"
+        );
+        assert_eq!(
+            file("void g(char *o) { path = o; }"),
+            (
+                vec!["4 QnxConnect ?".to_owned()],
+                vec!["/dev/a*".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_macro_with_two_values_names_no_path() {
+        let source = |second: &str| {
+            qnx_sites(&format!(
+                "#ifdef X\n#define P \"/dev/a\"\n#else\n#define P \"{second}\"\n#endif\nvoid f(void) {{ open(P, 0); }}\n"
+            ))
+            .0
+        };
+        assert_eq!(source("/dev/b"), ["7 QnxConnect ?"]);
+        assert_eq!(source("/dev/a"), ["7 QnxConnect /dev/a"]);
+    }
+
+    #[test]
+    fn two_connections_on_one_line_leave_a_send_unknown() {
+        let (clients, _) = qnx_sites(
+            "void f(void) {\n int a = open(\"/dev/a\", 0), b = open(\"/dev/b\", 0);\n MsgSend(a, 0, 0, 0, 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["3 QnxConnect /dev/a", "3 QnxConnect /dev/b", "4 QnxSend ?"]
+        );
+    }
+
+    /// Outside `/dev` a path may be a file. A message sent to it says it is not.
+    #[test]
+    fn a_path_outside_dev_counts_when_messages_are_sent_to_it() {
+        let (clients, _) = qnx_sites(
+            "void f(void) {\n int a = open(\"/vehicle/speed\", 0);\n MsgSend(a, 0, 0, 0, 0);\n int b = open(\"/etc/conf\", 0);\n}\n",
+        );
+        assert_eq!(
+            clients,
+            ["3 QnxConnect /vehicle/speed", "4 QnxSend /vehicle/speed"]
+        );
+    }
+
+    #[test]
+    fn a_hub_sits_where_its_server_is() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (
+                "client/a.c",
+                "#include <sys/neutrino.h>\nvoid f(void) { open(\"/dev/a\", 0); }\n",
+            ),
+            (
+                "server/b.c",
+                "void f(void) { resmgr_attach(d, 0, \"/dev/a\", 0, 0, 0, 0, 0); }\n",
+            ),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let graph = empty_db();
+        scan_workspace_event(&graph, dir.path(), &RepoNamespace::for_test()).unwrap();
+        let hub = graph
+            .get_all_nodes()
+            .into_iter()
+            .find(|node| node.node_type == NodeType::Topic)
+            .unwrap();
+        assert_eq!(hub.path, "server/b.c");
+    }
 
     fn gate_fixture(ext: &str) -> (Lang, TopicIdioms, IdiomGates) {
         let dir = tempfile::tempdir().unwrap();

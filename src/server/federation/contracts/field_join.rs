@@ -80,6 +80,7 @@ pub(crate) fn collect_endpoint_schemas(
     edges: &[GraphEdge],
     assignments: &BTreeMap<String, ServiceName>,
     config: &crate::federation::contracts::config::ContractFederationConfig,
+    qnx_structs: &super::joiner::qnx::QnxStructs<'_>,
 ) -> EndpointSchemas {
     // 1. Index every Schema + Field node by global id so we can
     //    resolve their contract payloads in O(1).
@@ -274,6 +275,58 @@ pub(crate) fn collect_endpoint_schemas(
             .entry(endpoint_id)
             .or_default()
             .insert(Direction::Payload, schema_gid);
+    }
+
+    // A QNX path's payload is the struct its clients send, as the server
+    // defines it. A path that carries several types has no single payload
+    // schema; `ContractIndex::qnx_payloads` lists them per send.
+    let mut qnx_types: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for fact in nodes.iter().flat_map(|node| &node.contract) {
+        if let ContractFact::QnxPayload(payload) = fact {
+            qnx_types.insert((&payload.type_name, &payload.topic));
+        }
+    }
+    for node in nodes {
+        if !node
+            .contract
+            .iter()
+            .any(|fact| matches!(fact, ContractFact::QnxServer(_)))
+        {
+            continue;
+        }
+        let Some(service) = assignments.get(&node.id) else {
+            continue;
+        };
+        let Some((endpoint_id, _)) =
+            super::joiner::endpoints::contract_key_for_provider(node, service, config)
+        else {
+            continue;
+        };
+        let sent: BTreeSet<&str> = qnx_types
+            .iter()
+            .filter(|(_, path)| qnx_structs.serves(&endpoint_id, path))
+            .map(|(name, _)| *name)
+            .collect();
+        let mut definitions = sent
+            .into_iter()
+            .filter_map(|name| qnx_structs.server_definition(&endpoint_id, name));
+        let (Some(schema), None) = (definitions.next(), definitions.next()) else {
+            continue;
+        };
+        let (Some(fields), Ok(schema_id)) = (
+            fields_by_schema.get(&schema.id),
+            GlobalId::parse(&schema.id),
+        ) else {
+            continue;
+        };
+        by_endpoint
+            .entry(endpoint_id.clone())
+            .or_default()
+            .insert(Direction::Payload, fields.clone());
+        schema_node
+            .entry(endpoint_id)
+            .or_default()
+            .insert(Direction::Payload, schema_id);
     }
 
     EndpointSchemas {
@@ -734,6 +787,16 @@ mod tests {
     /// `EndpointSchemas` does not derive `PartialEq`, so the
     /// comparison is over its `Debug` rendering — stable here because
     /// the maps are `BTreeMap` and the lists are `Vec`.
+    fn schemas_of(
+        nodes: &[GraphNode],
+        edges: &[GraphEdge],
+        assignments: &BTreeMap<String, ServiceName>,
+        config: &crate::federation::contracts::config::ContractFederationConfig,
+    ) -> EndpointSchemas {
+        let structs = super::super::joiner::qnx::QnxStructs::collect(nodes, assignments, config);
+        collect_endpoint_schemas(nodes, edges, assignments, config, &structs)
+    }
+
     #[test]
     fn topic_provider_choice_is_independent_of_node_order() {
         use crate::federation::contracts::config::{
@@ -860,9 +923,9 @@ mod tests {
         // The edge list order is not what is under test; keep it fixed.
         let edges = vec![has_field];
 
-        let a = collect_endpoint_schemas(&forward, &edges, &assignments, &config);
-        let b = collect_endpoint_schemas(&reverse, &edges, &assignments, &config);
-        let c = collect_endpoint_schemas(&only_winner, &edges, &assignments, &config);
+        let a = schemas_of(&forward, &edges, &assignments, &config);
+        let b = schemas_of(&reverse, &edges, &assignments, &config);
+        let c = schemas_of(&only_winner, &edges, &assignments, &config);
 
         assert!(
             !a.by_endpoint.is_empty(),
@@ -902,8 +965,8 @@ mod tests {
         // also pick the lowest node id.
         let mut sibling_assignments = BTreeMap::new();
         sibling_assignments.insert(schema_id, svc.clone());
-        let d1 = collect_endpoint_schemas(&forward, &edges, &sibling_assignments, &config);
-        let d2 = collect_endpoint_schemas(&reverse, &edges, &sibling_assignments, &config);
+        let d1 = schemas_of(&forward, &edges, &sibling_assignments, &config);
+        let d2 = schemas_of(&reverse, &edges, &sibling_assignments, &config);
         assert!(
             !d1.by_endpoint.is_empty(),
             "fallback tier resolved no topic provider — that check would be vacuous"
@@ -1661,7 +1724,7 @@ mod tests {
             (fld.id.clone(), "orders"),
         ]);
         let cfg = cfg_without_decl(&["orders"]);
-        let out = collect_endpoint_schemas(
+        let out = schemas_of(
             &[topic, schema, fld],
             &[has_field, payload_edge],
             &assignments,
@@ -1700,7 +1763,7 @@ mod tests {
             "schemas/orders.avsc",
             "orders.events",
         );
-        let out = collect_endpoint_schemas(
+        let out = schemas_of(
             &[decoy, decoy_field, topic],
             &[has_field],
             &assignments,
@@ -1740,7 +1803,7 @@ mod tests {
             "schemas/orders.avsc",
             "orders.events",
         );
-        let out = collect_endpoint_schemas(
+        let out = schemas_of(
             &[decoy, real, schema, fld],
             &[has_field],
             &assignments,
@@ -1784,7 +1847,7 @@ mod tests {
             "schemas/orders.avsc",
             "orders.events",
         );
-        let out = collect_endpoint_schemas(
+        let out = schemas_of(
             &[mine, sibling, schema, fld],
             &[has_field],
             &assignments,
@@ -1832,7 +1895,7 @@ mod tests {
             "schemas/orders.avsc",
             "orders.events",
         );
-        let out = collect_endpoint_schemas(
+        let out = schemas_of(
             &[http, decoy, sibling, schema, fld],
             &[has_field],
             &assignments,

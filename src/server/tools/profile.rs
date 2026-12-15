@@ -189,6 +189,18 @@ mod tests {
     }
 
     #[test]
+    fn the_qnx_map_is_shown_with_the_other_contract_tools() {
+        // It is the only tool with the QNX struct layouts. Clients load `contracts` to ask
+        // about contracts, and an agent cannot call a tool it is not shown.
+        let contracts = ToolProfile {
+            packages: vec![Package::Contracts],
+            ..Default::default()
+        };
+        assert!(profile_allows_inner(&contracts, "list_contracts"));
+        assert!(profile_allows_inner(&contracts, "get_qnx_ipc_map"));
+    }
+
+    #[test]
     fn packages_opt_in_one_at_a_time() {
         let verify = ToolProfile {
             packages: vec![Package::Verify],

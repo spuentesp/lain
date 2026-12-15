@@ -119,6 +119,7 @@ pub fn readiness_requirement(name: &str) -> Option<ReadinessRequirement> {
             | "search_org"
             | "get_cross_repo_blast_radius"
             | "get_cross_repo_blast_radius_for_repo"
+            | "get_qnx_ipc_map"
             | "get_workspace_graph"
             // Tier 3 — dynamic-dispatch mitigation. Reads the static
             // graph, the overlay, the heuristic sensor's edges, and

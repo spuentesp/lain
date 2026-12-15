@@ -69,8 +69,8 @@ registry the server filters with.
 | `ops` | 9 | Server health, reload, LSP install, re-enrichment |
 | `federation` | 5 | Org-wide queries (shown automatically in federation mode) |
 | `workspace` | 4 | Workspace groups (shown automatically when configured) |
-| `contracts` | 16 | Service view across the federation (`list_services`, `get_service`); snapshot pinning (`prepare_snapshot`, `get_snapshot`); contract view (`list_contracts`, `get_contract`, `list_unresolved`, `check_binding`, `apply_contract_context`); service references (`list_service_refs`); analysis (`diff_contracts`, `trace_impact`, `trace_flow`, `get_coverage`); evidence (`resolve_evidence`, `read_source`) |
-| `full` | 100 | Every registered tool |
+| `contracts` | 17 | Service view across the federation (`list_services`, `get_service`); snapshot pinning (`prepare_snapshot`, `get_snapshot`); contract view (`list_contracts`, `get_qnx_ipc_map`, `get_contract`, `list_unresolved`, `check_binding`, `apply_contract_context`); service references (`list_service_refs`); analysis (`diff_contracts`, `trace_impact`, `trace_flow`, `get_coverage`); evidence (`resolve_evidence`, `read_source`) |
+| `full` | 101 | Every registered tool |
 
 ### Role recipes
 
@@ -239,6 +239,7 @@ Tools that are easy to over-trust — what they actually mean:
 | `get_coupling_radar` | Files that change together in git history | A static dependency. Temporal correlation, not lexical. |
 | `semantic_search` | Nearest neighbours by embedding | Exact matches. Use `query_graph` for those. **Conditional on model state**: with no model on disk it is filtered from `tools/list` entirely (no advertised tool, not an "unavailable" answer); with the installer's default model it is advertised immediately and reports `warming_up` through `get_capabilities` until the model finishes loading. |
 | `get_cross_repo_blast_radius` | Callers across the federation (**incoming** `Calls`) | What the symbol depends on — that's `trace_dependency`. `depth` is a string range (`"1..3"`). |
+| `get_qnx_ipc_map` | QNX namespace providers, clients, message payloads, image entries and unresolved call sites | Runtime IPC activity or resolution of dynamic paths. |
 
 Several of these tools also report an `answer_scope` reason
 (`ambiguous_target`, `dynamic_target`, `stale_or_unindexed`,

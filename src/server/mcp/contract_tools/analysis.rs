@@ -38,12 +38,15 @@ use super::{ContractToolEntry, ContractToolFuture, ToolOutcome};
 use crate::federation::contracts::changed_files::{MirrorChangedFiles, MultiRepoChangedFiles};
 use crate::federation::contracts::diff::{
     build_coverage, classify, coverage_complete, diff_consumers_until, diff_contracts_until,
-    evaluate, ChangeKind, Class, Compat, ContractSurface, Coverage as DiffCoverage, Impact,
-    ReviewedRepo, Scope as DiffScope, UnreviewedRepo,
+    evaluate, Affected, ChangeKind, Class, Compat, ContractSurface, Coverage as DiffCoverage,
+    Impact, Reason as DiffReason, ReviewedRepo, Scope as DiffScope, UnreviewedRepo,
 };
 use crate::federation::contracts::index::{ContractIndex, EndpointId};
 use crate::federation::contracts::model::ServiceName;
-use crate::federation::contracts::model::{ContractKey, Direction, JsonPath, MethodSpec};
+use crate::federation::contracts::model::{
+    ContractKey, Direction, JsonPath, MethodSpec, PathSegment, QnxStructField, TypeDesc,
+};
+use crate::federation::contracts::qnx_layout::{self, QnxLayoutChange};
 use crate::federation::contracts::snapshots::record::SnapshotRecord;
 use crate::federation::graph_backend::{GraphBackend, ImpactPath as GraphImpactPath, ImpactResult};
 use crate::federation::repo_id::GlobalId;
@@ -302,6 +305,7 @@ async fn run_diff_contracts(
     };
     let mut all_changes = provider_changes;
     all_changes.extend(consumer_changes);
+    all_changes.retain(|change| !is_qnx_field_change(&change.kind));
 
     let scope = build_scope(&head_record);
     let (coverage_repos, repo_coverages) =
@@ -379,7 +383,13 @@ async fn run_diff_contracts(
         }
     }
 
-    let mut evaluated: Vec<(Impact, Compat, ChangeKind, ServiceName)> = Vec::new();
+    let mut evaluated: Vec<(
+        Impact,
+        Compat,
+        ChangeKind,
+        ServiceName,
+        Option<QnxLayoutChange>,
+    )> = Vec::new();
     for change in all_changes {
         check_deadline!();
         let mut eval_kind = change.kind.clone();
@@ -414,7 +424,40 @@ async fn run_diff_contracts(
             kind: eval_kind,
         };
         let impact = evaluate(&eval_change, &base_surface, &head_surface, &coverage);
-        evaluated.push((impact, compat, change.kind, change.service));
+        evaluated.push((impact, compat, change.kind, change.service, None));
+    }
+
+    let qnx_changes = qnx_layout::layout_changes(
+        qnx_layout::View {
+            index: &base_index,
+            backend: base_fed.backend.as_ref(),
+        },
+        qnx_layout::View {
+            index: &head_index,
+            backend: head_fed.backend.as_ref(),
+        },
+    );
+    // A raw memory message has no fallback for a client nobody found, so an
+    // unresolved call that may go to a changed path leaves the list open.
+    let changed_paths: BTreeSet<_> = qnx_changes.iter().map(|qnx| &qnx.endpoint).collect();
+    for endpoint in changed_paths {
+        check_deadline!();
+        coverage.complete &= coverage_complete(&coverage, Some(endpoint), &head_index);
+    }
+    for qnx in qnx_changes {
+        check_deadline!();
+        let change = crate::federation::contracts::diff::Change {
+            service: qnx.endpoint.0.clone(),
+            kind: qnx_change_kind(&qnx),
+        };
+        let mut impact = evaluate(&change, &base_surface, &head_surface, &coverage);
+        apply_qnx_verdict(&mut impact, &qnx, &head_surface);
+        let compat = if qnx.definition_mismatch {
+            Compat::Breaking
+        } else {
+            Compat::NeedsReview
+        };
+        evaluated.push((impact, compat, change.kind, change.service, Some(qnx)));
     }
 
     let min_class = min_impact.unwrap_or(Class::NoKnownImpact);
@@ -426,7 +469,7 @@ async fn run_diff_contracts(
     // the *mutation* once (ground truth scenario 2: one optional
     // `currency` addition → 1, not 3).
     let mut compatible_seen: BTreeSet<String> = BTreeSet::new();
-    for (impact, compat, kind, service) in evaluated {
+    for (impact, compat, kind, service, qnx) in evaluated {
         if deadline_expired(deadline) {
             return Ok(timeout_outcome(
                 &head_label,
@@ -442,7 +485,18 @@ async fn run_diff_contracts(
             }
         }
         if let Some(ref rf) = repo_filter {
-            if !change_repo_set(&kind, &service, &base_index, &head_index).contains(rf.as_str()) {
+            // A layout change also belongs to the repository of the header,
+            // which need not be the server's, and to its senders.
+            let in_qnx = qnx.as_ref().is_some_and(|change| {
+                change.schema.repo_id() == rf.as_str()
+                    || change
+                        .sites
+                        .iter()
+                        .any(|(site, _)| site.repo_id() == rf.as_str())
+            });
+            if !in_qnx
+                && !change_repo_set(&kind, &service, &base_index, &head_index).contains(rf.as_str())
+            {
                 continue;
             }
         }
@@ -475,6 +529,21 @@ async fn run_diff_contracts(
             &head_index,
             enclosing.as_ref(),
         );
+        if let Some(qnx) = qnx {
+            value["class"] = json!(cls.as_str());
+            value["qnx"] = qnx_change_value(&qnx);
+            if let Some(field) = qnx.first_difference() {
+                value["field"] = json!(field.path);
+                let spelled = |fields: &[QnxStructField]| {
+                    fields
+                        .iter()
+                        .find(|other| other.path == field.path)
+                        .map(|other| other.c_type.clone())
+                };
+                value["from"] = json!(spelled(&qnx.old).unwrap_or_default());
+                value["to"] = json!(spelled(&qnx.new).unwrap_or_default());
+            }
+        }
         attach_change_paths(
             &mut value,
             &kind,
@@ -625,6 +694,95 @@ fn direction_of_change(kind: &ChangeKind) -> Option<Direction> {
         | ChangeKind::EnumValueAdded { direction, .. } => Some(*direction),
         _ => None,
     }
+}
+
+/// Whether the generic differ's field change is about a QNX payload. Those are
+/// replaced by one layout change per struct: order and C type matter there.
+fn is_qnx_field_change(kind: &ChangeKind) -> bool {
+    let (ChangeKind::FieldRemoved { endpoint, .. }
+    | ChangeKind::FieldAdded { endpoint, .. }
+    | ChangeKind::FieldRenamed { endpoint, .. }
+    | ChangeKind::FieldTypeChanged { endpoint, .. }) = kind
+    else {
+        return false;
+    };
+    matches!(&endpoint.1, ContractKey::Topic { broker, .. } if broker == "qnx")
+}
+
+/// The generic kind a QNX change is filed under, for clients that do not read
+/// the `qnx` object.
+fn qnx_change_kind(change: &QnxLayoutChange) -> ChangeKind {
+    let path = JsonPath(vec![PathSegment::Name(
+        change
+            .first_difference()
+            .map(|field| field.path.clone())
+            .unwrap_or_default(),
+    )]);
+    let endpoint = change.endpoint.clone();
+    let direction = Direction::Payload;
+    if change.only_removes() {
+        ChangeKind::FieldRemoved {
+            endpoint,
+            direction,
+            path,
+        }
+    } else {
+        ChangeKind::FieldTypeChanged {
+            endpoint,
+            direction,
+            path,
+            from: TypeDesc::Unknown,
+            to: TypeDesc::Unknown,
+            required: true,
+        }
+    }
+}
+
+/// Report exactly the change's send sites as affected, with its class.
+fn apply_qnx_verdict(impact: &mut Impact, change: &QnxLayoutChange, head: &ContractSurface) {
+    let class = change.class();
+    let reason = match class {
+        Class::Verified => DiffReason::StaticBinding,
+        _ => DiffReason::NeedsReview,
+    };
+    impact.class = class;
+    impact.reason = Some(reason);
+    impact.compatible_changes = 0;
+    impact.affected = head
+        .consumers
+        .iter()
+        .filter(|(_, def)| change.sites.iter().any(|(site, _)| *site == def.call))
+        .map(|(consumer, _)| Affected {
+            service: ServiceName(consumer.caller.repo.as_str().to_owned()),
+            consumer: consumer.clone(),
+            class,
+            reason,
+        })
+        .collect();
+}
+
+fn qnx_change_value(change: &QnxLayoutChange) -> Value {
+    let names = |fields: &[QnxStructField]| {
+        fields
+            .iter()
+            .map(|field| field.path.clone())
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "change": if change.definition_mismatch { "DefinitionMismatch" } else { "LayoutChanged" },
+        "struct": change.struct_name,
+        "header": super::contracts::qnx_header(&change.schema),
+        "fields_old": names(&change.old),
+        "fields_new": names(&change.new),
+        "conditional": change.conditional,
+        "sites": change.sites.iter().map(|(site, association)| json!({
+            "repo": site.repo_id(),
+            "path": site.path().unwrap_or_default(),
+            "line": site.line_start().unwrap_or(0),
+            "site_kind": "send",
+            "association": association.as_str(),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The endpoint a provider-side change is about (§9.1 ids).

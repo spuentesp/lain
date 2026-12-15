@@ -94,6 +94,8 @@ pub enum SensorOwner {
     /// plus `Produces` / `Consumes` edges. Its `replace_sensor_output`
     /// call retracts only those.
     EventSensor,
+    /// QNX mkifs image entries and `waitfor` dependencies.
+    QnxBuildfileSensor,
     /// Phase D (spec §7): the sql sensor owns `Table` nodes, the
     /// synthetic `sql-read:` consumer nodes, and `ReadsTable` /
     /// `WritesTable` edges. A rescan replaces only its own previous
@@ -198,7 +200,10 @@ fn derive_owner(
                 // never passed to `replace_sensor_output` — so those
                 // nodes were never retracted either.
                 Some(SensorOwner::GraphqlProviderSensor)
-            } else if node.path.ends_with(".avsc") || node.path.ends_with(".schema.json") {
+            } else if node.path.ends_with(".avsc")
+                || node.path.ends_with(".schema.json")
+                || node.path.ends_with(".h")
+            {
                 // Payload schemas (Avro / JSON-Schema) belong to the
                 // event/topic sensor: `event_sensor` walks `*.avsc`
                 // and `*.schema.json` and emits these nodes
@@ -220,7 +225,10 @@ fn derive_owner(
                 Some(SensorOwner::GrpcProviderSensor)
             } else if node.path.ends_with(".graphql") || node.path.ends_with(".gql") {
                 Some(SensorOwner::GraphqlProviderSensor)
-            } else if node.path.ends_with(".avsc") || node.path.ends_with(".schema.json") {
+            } else if node.path.ends_with(".avsc")
+                || node.path.ends_with(".schema.json")
+                || node.path.ends_with(".h")
+            {
                 // Same routing as the `Schema` arm above: the emitter
                 // (`event_sensor` for payload schemas) owns its fields.
                 Some(SensorOwner::EventSensor)
@@ -293,6 +301,10 @@ fn derive_owner(
         // retracted `grpc_provider`'s Schema/Field nodes and
         // RequestSchema/ResponseSchema edges on every run.
         (_, Some(ContractFact::RpcProvider(_))) => Some(SensorOwner::GrpcProviderSensor),
+        (_, Some(ContractFact::QnxPayload(_))) => Some(SensorOwner::EventSensor),
+        (_, Some(ContractFact::QnxImageEntry(_))) | (_, Some(ContractFact::QnxWaitFor(_))) => {
+            Some(SensorOwner::QnxBuildfileSensor)
+        }
         (_, Some(ContractFact::RpcHandler(_))) => Some(SensorOwner::GrpcHandlerLinkSensor),
         (NodeType::Function, _)
             if node

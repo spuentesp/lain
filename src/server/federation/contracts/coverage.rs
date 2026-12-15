@@ -128,6 +128,7 @@ pub fn lang_label(l: Lang) -> &'static str {
         Lang::CSharp => "csharp",
         Lang::Ruby => "ruby",
         Lang::Kotlin => "kotlin",
+        Lang::C => "c",
     }
 }
 
@@ -146,6 +147,7 @@ pub fn lang_for_label(s: &str) -> Option<Lang> {
         "csharp" => Lang::CSharp,
         "ruby" => Lang::Ruby,
         "kotlin" => Lang::Kotlin,
+        "c" => Lang::C,
         _ => return None,
     })
 }

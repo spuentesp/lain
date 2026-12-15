@@ -3,6 +3,21 @@
 All notable changes to LAIN are documented here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **QNX message passing contracts.** Lain links `resmgr_attach` /
+  `name_attach` servers to `name_open` / `open` / `MsgSend` clients across
+  repositories, with the C struct each send carries. The new
+  `get_qnx_ipc_map` tool lists servers, clients, payload layouts, image
+  entries and unresolved sites. `diff_contracts` reports a changed message
+  struct as `LayoutChanged`, and a client whose own copy no longer matches as
+  `DefinitionMismatch`. A path below a server registered with
+  `_RESMGR_FLAG_DIR` binds to it as a heuristic. The fixture was checked
+  against QNX 8.0 in QEMU (`tests/fixtures/qnx/qemu`). See
+  `docs/protocol-coverage.md` for the limits.
+
 ## [0.16.3] - 2026-11-27
 
 ### Fixed
