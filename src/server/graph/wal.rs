@@ -57,6 +57,15 @@ pub enum GraphOp {
     },
 }
 
+/// An upsert to log, borrowed from the batch that will be applied: a large
+/// batch is not copied to be logged. Encodes to the same bytes as [`GraphOp`],
+/// so the variants must stay in its order.
+#[derive(Debug, Serialize)]
+pub enum UpsertRef<'a> {
+    UpsertNode(&'a GraphNode),
+    UpsertEdge(&'a GraphEdge),
+}
+
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -91,7 +100,7 @@ fn crc32c(data: &[u8]) -> u32 {
 const FRAME_HEADER_LEN: usize = 4;
 const FRAME_CRC_LEN: usize = 4;
 
-fn encode_frame(op: &GraphOp, out: &mut Vec<u8>) -> std::io::Result<()> {
+fn encode_frame(op: &impl Serialize, out: &mut Vec<u8>) -> std::io::Result<()> {
     let payload = bincode::serde::encode_to_vec(op, bincode::config::legacy())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -173,16 +182,39 @@ impl WalWriter {
         }
     }
 
-    /// Append `ops` as consecutive frames with ONE write. A crash mid-write
-    /// tears at most the tail frame, which replay discards.
-    pub fn append(&mut self, ops: &[GraphOp]) -> std::io::Result<()> {
-        if ops.is_empty() {
+    /// Append `ops` ([`GraphOp`] or [`UpsertRef`]) as consecutive frames, with
+    /// at most one sync. A crash mid-write tears at most the tail frame, which
+    /// replay discards.
+    pub fn append<Op: Serialize>(
+        &mut self,
+        ops: impl IntoIterator<Item = Op>,
+    ) -> std::io::Result<()> {
+        const WRITE_BYTES: usize = 1024 * 1024;
+        let mut ops = ops.into_iter().peekable();
+        if ops.peek().is_none() {
             return Ok(());
         }
         let mut buf = Vec::new();
         for op in ops {
-            encode_frame(op, &mut buf)?;
+            encode_frame(&op, &mut buf)?;
+            if buf.len() >= WRITE_BYTES {
+                self.write(&buf)?;
+                buf.clear();
+            }
         }
+        self.write(&buf)?;
+        let due = match self.policy {
+            SyncPolicy::Always => true,
+            SyncPolicy::Interval(d) => self.last_sync.elapsed() >= d,
+            SyncPolicy::Never => false,
+        };
+        if due {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<()> {
         if self.file.is_none() {
             let created = !self.path.exists();
             if let Some(parent) = self.path.parent() {
@@ -203,16 +235,8 @@ impl WalWriter {
             }
         }
         let file = self.file.as_mut().expect("opened above");
-        file.write_all(&buf)?;
+        file.write_all(buf)?;
         self.unsynced = true;
-        let due = match self.policy {
-            SyncPolicy::Always => true,
-            SyncPolicy::Interval(d) => self.last_sync.elapsed() >= d,
-            SyncPolicy::Never => false,
-        };
-        if due {
-            self.sync()?;
-        }
         Ok(())
     }
 
@@ -438,6 +462,46 @@ mod tests {
             id.to_string(),
             format!("/src/{id}.rs"),
         )
+    }
+
+    #[test]
+    fn a_borrowed_upsert_is_logged_like_an_owned_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = |name: &str| WalWriter::new(dir.path().join(name), SyncPolicy::Never);
+        let node = node("a");
+        let edge = GraphEdge::new(EdgeType::Calls, "a".to_owned(), "b".to_owned());
+        log("owned")
+            .append([
+                GraphOp::UpsertNode(node.clone()),
+                GraphOp::UpsertEdge(edge.clone()),
+            ])
+            .unwrap();
+        log("borrowed")
+            .append([UpsertRef::UpsertNode(&node), UpsertRef::UpsertEdge(&edge)])
+            .unwrap();
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(read("owned"), read("borrowed"));
+    }
+
+    #[test]
+    fn a_batch_larger_than_one_write_is_replayed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.wal");
+        let nodes: Vec<_> = (0..40)
+            .map(|n| node(&format!("{n}-{}", "x".repeat(50_000))))
+            .collect();
+        WalWriter::new(path.clone(), SyncPolicy::Never)
+            .append(nodes.iter().map(UpsertRef::UpsertNode))
+            .unwrap();
+        let mut names = Vec::new();
+        replay(&path, |op| {
+            if let GraphOp::UpsertNode(node) = op {
+                names.push(node.name.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(names.iter().eq(nodes.iter().map(|node| &node.name)));
     }
 
     #[test]

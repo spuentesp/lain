@@ -18,6 +18,13 @@ fn should_flush(pending_nodes: usize, batch_size: usize) -> bool {
     pending_nodes >= batch_size
 }
 
+/// How many scan batches may be running or waiting to be written. Scanning is
+/// faster than writing to the graph, so without a limit the results of a large
+/// repository pile up in memory.
+fn max_scans_ahead() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()) * 2
+}
+
 /// Count one failed unit of scan work and log it. Shared by the scan loop so
 /// the counter and its log line cannot drift apart.
 fn record_scan_failure(failed: &mut usize, what: &str, error: impl std::fmt::Display) {
@@ -445,46 +452,53 @@ impl LainServer {
         // again through its task id.
         let mut index_of_task: std::collections::HashMap<tokio::task::Id, usize> =
             std::collections::HashMap::new();
-        for (chunk_index, chunk) in file_chunks.into_iter().enumerate() {
-            // AGENT_UX_ROADMAP.md M4 follow-up: cancel between batches.
-            // Spawning new work after a cancel would keep the runtime
-            // busy past the shutdown budget.
-            if cancel.is_cancelled() {
-                info!("build_core_memory: cancelled before scan batch");
-                return Err(LainError::Cancelled);
-            }
-            let lsp = self.ingest().lsp_pool().next();
-            let workspace = self.ingest().config().workspace.clone();
-            let commit_hash = latest_commit.clone();
-            let git_time = latest_time;
-            // `RepoNamespace` is `Copy`; capturing by value gives the
-            // spawned task an owned `RepoNamespace` to borrow from, instead
-            // of borrowing `&self.ingest().id_namespace()` which would dangle past
-            // `self`'s lifetime.
-            let namespace = *self.ingest().id_namespace();
-            let cancel_for_spawn = cancel.clone();
-            // B4 — Arc-clone the per-scan LSP cache into the task so
-            // every chunk shares the same cache instance.
-            let lsp_cache_for_task = std::sync::Arc::clone(&lsp_cache);
+        let mut chunks = file_chunks.into_iter().enumerate();
+        let mut scan_next =
+            |set: &mut tokio::task::JoinSet<_>,
+             index_of_task: &mut std::collections::HashMap<tokio::task::Id, usize>| {
+                let Some((chunk_index, chunk)) = chunks.next() else {
+                    return;
+                };
+                let lsp = self.ingest().lsp_pool().next();
+                let workspace = self.ingest().config().workspace.clone();
+                let commit_hash = latest_commit.clone();
+                let git_time = latest_time;
+                // `RepoNamespace` is `Copy`; capturing by value gives the
+                // spawned task an owned `RepoNamespace` to borrow from, instead
+                // of borrowing `&self.ingest().id_namespace()` which would dangle past
+                // `self`'s lifetime.
+                let namespace = *self.ingest().id_namespace();
+                let cancel_for_spawn = cancel.clone();
+                // B4 — Arc-clone the per-scan LSP cache into the task so
+                // every chunk shares the same cache instance.
+                let lsp_cache_for_task = std::sync::Arc::clone(&lsp_cache);
 
-            let task = set.spawn(async move {
-                (
-                    chunk_index,
-                    scan_file_batch(
-                        chunk,
-                        workspace,
-                        Some(lsp),
-                        lsp_sync_time,
-                        git_time,
-                        commit_hash,
-                        &namespace,
-                        cancel_for_spawn,
-                        Some(&*lsp_cache_for_task),
+                let task = set.spawn(async move {
+                    (
+                        chunk_index,
+                        scan_file_batch(
+                            chunk,
+                            workspace,
+                            Some(lsp),
+                            lsp_sync_time,
+                            git_time,
+                            commit_hash,
+                            &namespace,
+                            cancel_for_spawn,
+                            Some(&*lsp_cache_for_task),
+                        )
+                        .await,
                     )
-                    .await,
-                )
-            });
-            index_of_task.insert(task.id(), chunk_index);
+                });
+                index_of_task.insert(task.id(), chunk_index);
+            };
+        if cancel.is_cancelled() {
+            info!("build_core_memory: cancelled before scan batch");
+            return Err(LainError::Cancelled);
+        }
+        let scans_ahead = max_scans_ahead();
+        for _ in 0..scans_ahead {
+            scan_next(&mut set, &mut index_of_task);
         }
 
         // 2. Reduce Phase: Incremental flush — write partial results as tasks complete
@@ -556,6 +570,8 @@ impl LainServer {
             }
             while let Some(outcome) = in_order.remove(&next_chunk) {
                 next_chunk += 1;
+                // One result leaves the queue, one more scan may start.
+                scan_next(&mut set, &mut index_of_task);
                 match outcome {
                     Ok(batch_results) => {
                         // Process each file result in this batch
@@ -1864,10 +1880,11 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
         .collect();
 
     let mut set = tokio::task::JoinSet::new();
-    for chunk in file_chunks {
-        if cancel.is_cancelled() {
-            return Err(LainError::Cancelled);
-        }
+    let mut chunks = file_chunks.into_iter();
+    let mut scan_next = |set: &mut tokio::task::JoinSet<_>| {
+        let Some(chunk) = chunks.next() else {
+            return;
+        };
         let lsp_mux = lsp_pool.map(|pool| pool.next());
         let workspace = path.to_path_buf();
         let commit_hash = latest_commit.clone();
@@ -1897,6 +1914,12 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
             )
             .await
         });
+    };
+    if cancel.is_cancelled() {
+        return Err(LainError::Cancelled);
+    }
+    for _ in 0..max_scans_ahead() {
+        scan_next(&mut set);
     }
 
     // Reduce phase
@@ -1959,6 +1982,8 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
                 warn!("[federation] Task join error: {}", e);
             }
         }
+        // One result was written to the graph, one more scan may start.
+        scan_next(&mut set);
     }
 
     if !batch_nodes.is_empty() {
@@ -1973,6 +1998,7 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
         }
         insert_edges_best_effort(graph, &batch_edges, "final batch");
     }
+    drop((batch_nodes, batch_edges));
 
     info!(
         "[federation] {:?}: scanned {} files, {} failed, {} external refs, {} static refs, {} pattern refs",
@@ -2012,6 +2038,7 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
         call_edges.len()
     );
     insert_edges_reporting(graph, &call_edges, "call")?;
+    drop((call_edges, all_external_refs));
 
     // Static resolve: tree-sitter derived Calls/Uses edges
     if cancel.is_cancelled() {
@@ -2050,6 +2077,7 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
         static_edges.len()
     );
     insert_edges_reporting(graph, &static_edges, "static")?;
+    drop(static_edges);
 
     // Pattern resolve: cross-boundary detection
     if cancel.is_cancelled() {
@@ -2068,6 +2096,7 @@ pub async fn index_one_repo(request: IndexRequest<'_>) -> Result<IndexOutcome, L
         pattern_edges.len()
     );
     graph.insert_edges_batch(&pattern_edges)?;
+    drop((pattern_edges, all_pattern_refs));
     // The pass's `Calls`-edge insert phases (call → static → pattern)
     // have all landed in the serving table; call answers for
     // `latest_commit` are complete again. `get_capabilities` reports

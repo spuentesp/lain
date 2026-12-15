@@ -845,9 +845,17 @@ impl FederatedIndex {
         // Serialize each phase against add_repo/remove_repo. The guard
         // must not cross an async suspension; neither phase awaits below.
         let _guard = self.projection_lock.lock();
-        let (batch_nodes, _) = self.project_graph(id)?;
-        let live: std::collections::HashSet<String> =
-            batch_nodes.iter().map(|n| n.id.clone()).collect();
+        let batch_nodes = {
+            let repo = self
+                .get_repo(id)
+                .ok_or_else(|| LainError::NotFound(format!("repo {id}")))?;
+            crate::federation::contracts::snapshots::manager::projected_nodes(
+                repo.db(),
+                id.as_str(),
+            )?
+        };
+        let live: std::collections::HashSet<&str> =
+            batch_nodes.iter().map(|n| n.id.as_str()).collect();
 
         // Batch upsert: one disk save at the end instead of ~N syncs.
         // The per-node path saved on every upsert and wedged the
@@ -887,7 +895,7 @@ impl FederatedIndex {
         // (about 77 MB on Saleor) to keep the ids of this one repo's stale ones.
         let mut stale: Vec<String> = Vec::new();
         self.backend.visit_nodes(&mut |n| {
-            if n.id.starts_with(&prefix) && !live.contains(&n.id) {
+            if n.id.starts_with(&prefix) && !live.contains(n.id.as_str()) {
                 stale.push(n.id.clone());
             }
         })?;
@@ -931,7 +939,7 @@ impl FederatedIndex {
     /// 1. **Intra-repo edges** — both endpoints rewritten to the
     ///    calling repo's global-id form, so the prefix `id:` appears
     ///    in both `source_id` and `target_id`. Reconciled against the
-    ///    current per-repo DB by `edge_identity_key` (pair + `site`
+    ///    current per-repo DB by `edge_identity` (pair + `site`
     ///    for the per-site `Produces`/`Consumes` legs): a stale edge
     ///    (one no longer in the DB) is retracted via `remove_edges`,
     ///    endpoints left intact.
@@ -973,23 +981,15 @@ impl FederatedIndex {
         let repo = self
             .get_repo(id)
             .ok_or_else(|| LainError::NotFound(format!("repo {id}")))?;
-        let nodes = repo.nodes();
-
-        // Build the local→global map from this repo's nodes. Edges
-        // reference per-repo node ids; the federated backend uses
-        // global ids. Recomputing this here keeps `project_edges`
-        // self-contained — it does not depend on `project_nodes`
-        // having been called in the same process. The shared
-        // `project_graph` helper produces the same map; we re-derive
-        // it below for `local_to_global` (used by the cross-repo
-        // external-edge stash and the cross-repo peer matching).
-        let (batch_nodes_owned, intra_edges) = self.project_graph(id)?;
-        let mut local_to_global: std::collections::HashMap<String, String> =
-            std::collections::HashMap::with_capacity(nodes.len());
-        for n in &nodes {
-            let gid = GlobalId::new(id, n.node_type.clone(), &n.path, &n.name, n.line_start);
-            local_to_global.insert(n.id.clone(), gid.as_str().to_string());
-        }
+        // Edges reference per-repo node ids; the federated backend uses
+        // global ids. Recomputing the map here keeps `project_edges`
+        // self-contained: it does not depend on `project_nodes` having been
+        // called in the same process.
+        let (intra_edges, local_to_global) =
+            crate::federation::contracts::snapshots::manager::projected_edges(
+                repo.db(),
+                id.as_str(),
+            )?;
 
         // Collect every edge this projection will write into one batch so
         // the reconciliation pass can diff against the backend's current
@@ -1122,27 +1122,24 @@ impl FederatedIndex {
         // many cross-repo peers would re-wedge the loader one disk sync
         // per match. `target_nodes` is keyed by id to dedupe: several
         // matches can target the same peer node.
-        // This repo's nodes re-keyed to global ids (the same rewrite
-        // `project_nodes` publishes via [`Self::project_graph`]) so
-        // cross-repo matching sees the id shape
-        // `find_cross_repo_matches` parses. The `batch_nodes_owned`
-        // already holds the rewritten nodes from the shared
-        // projection helper above.
-        // Suppress unused name collision — `batch_nodes_owned` is
-        // already in scope from the shared projection call.
-        let _ = batch_nodes_owned;
-        let batch_nodes_owned: Vec<GraphNode> = batch_nodes_owned;
+        // This repo's nodes that can match, re-keyed to global ids (the
+        // rewrite `project_nodes` publishes) so cross-repo matching sees the
+        // id shape it parses. With no other repo there is nothing to match.
+        let own_nodes: Vec<GraphNode> = if other_nodes.is_empty() {
+            Vec::new()
+        } else {
+            let mut own = repo.nodes_of_types(EdgeType::CrossRepoSameSymbol.source_types());
+            own.retain(|node| node.signature.is_some());
+            for node in &mut own {
+                node.id = global_id_str(id, node);
+            }
+            own
+        };
         let matcher = CrossRepoMatcher::new(&other_nodes);
         let mut target_nodes: std::collections::BTreeMap<String, GraphNode> =
             std::collections::BTreeMap::new();
         let mut signature_matches = std::collections::HashMap::new();
-        for new_node in &batch_nodes_owned {
-            if !EdgeType::CrossRepoSameSymbol
-                .source_types()
-                .contains(&new_node.node_type)
-            {
-                continue;
-            }
+        for new_node in &own_nodes {
             let Some(signature) = new_node.signature.as_deref() else {
                 continue;
             };
@@ -1209,7 +1206,7 @@ impl FederatedIndex {
         // federated edge alive as long as its endpoints were still
         // indexed — `project_edges` only upserted.
         //
-        // The diff key is `edge_identity_key`, NOT the bare
+        // The diff key is `edge_identity`, NOT the bare
         // `(edge_type, source_id, target_id)` triple: `Produces` /
         // `Consumes` identity includes `site` (one leg per
         // publish/subscribe site), so a leg that MOVED lines — or one
@@ -1227,7 +1224,7 @@ impl FederatedIndex {
         // source repo is removed.
         let prefix = format!("{}:", id.as_str());
         let new_keys: std::collections::HashSet<_> =
-            batch.iter().map(crate::graph::edge_identity_key).collect();
+            batch.iter().map(crate::graph::edge_identity).collect();
         // Visit by reference and clone only the stale edges: `all_edges()`
         // cloned every edge in the federation (about 44 MB plus strings on
         // Saleor) on each repo's reconciliation to keep a handful.
@@ -1252,7 +1249,7 @@ impl FederatedIndex {
                 // them. The mint pass reconciles its own set (adds and
                 // retracts) when it runs.
                 && !crate::federation::anchor_miner::is_minted_edge(e)
-                && !new_keys.contains(&crate::graph::edge_identity_key(e));
+                && !new_keys.contains(&crate::graph::edge_identity(e));
             if is_stale {
                 stale.push(e.clone());
             }
@@ -1408,8 +1405,8 @@ impl FederatedIndex {
             .map(|s| crate::federation::contracts::model::ServiceName(s.name.clone()));
         let call_sites: std::collections::HashSet<(String, u32)> = repo
             .db()
-            .get_all_nodes()
-            .into_iter()
+            .graph_ref_for_read()
+            .node_weights()
             .filter(|n| n.node_type == crate::schema::NodeType::HttpClientCall)
             .map(|n| (n.path.clone(), n.line_start.unwrap_or(0)))
             .collect();
@@ -1911,33 +1908,28 @@ impl FederatedIndex {
 
         // Collect the contract-bearing edges the joiner needs:
         // `HasField`, `RequestSchema`, `ResponseSchema`, and
-        // `ReadsFrom` (the §7.5 input). Reading every edge and
-        // filtering would be cheaper than scanning the backend's full
-        // edge set with a type filter, but `all_edges()` is one
-        // round trip per call — fine for the size of edges we expect
-        // here. Other edge types are skipped.
-        let contract_edges: Vec<GraphEdge> = self
-            .backend
-            .all_edges()?
-            .into_iter()
-            .filter(|e| {
-                matches!(
-                    e.edge_type,
-                    EdgeType::HasField
-                        | EdgeType::RequestSchema
-                        | EdgeType::ResponseSchema
-                        | EdgeType::PayloadSchema
-                        | EdgeType::ReadsFrom
-                )
-            })
-            .filter(|e| {
-                // Either side touching a contract node — saves us
-                // from sweeping every cross-repo `Calls` edge that
-                // happens to flow through one of the kept types.
-                contract_node_id_set.contains(&e.source_id)
-                    || contract_node_id_set.contains(&e.target_id)
-            })
-            .collect();
+        // `ReadsFrom` (the §7.5 input). Visited by reference: only the
+        // edges kept are copied.
+        let mut contract_edges: Vec<GraphEdge> = Vec::new();
+        self.backend.visit_edges(&mut |e| {
+            let kept = matches!(
+                e.edge_type,
+                EdgeType::HasField
+                    | EdgeType::RequestSchema
+                    | EdgeType::ResponseSchema
+                    | EdgeType::PayloadSchema
+                    | EdgeType::ReadsFrom
+            );
+            // Either side touching a contract node — saves us
+            // from sweeping every cross-repo `Calls` edge that
+            // happens to flow through one of the kept types.
+            if kept
+                && (contract_node_id_set.contains(&e.source_id)
+                    || contract_node_id_set.contains(&e.target_id))
+            {
+                contract_edges.push(e.clone());
+            }
+        })?;
 
         let mut out = {
             // S3 fix: build the per-repo Phase B + Phase C
@@ -1998,13 +1990,13 @@ impl FederatedIndex {
             .iter()
             .map(|e| (e.source_id.clone(), e.target_id.clone()))
             .collect();
-        let existing: std::collections::BTreeMap<_, _> = self
-            .backend
-            .all_edges()?
-            .into_iter()
-            .filter(|e| e.edge_type == EdgeType::Binds)
-            .map(|e| ((e.source_id.clone(), e.target_id.clone()), e))
-            .collect();
+        let mut existing: std::collections::BTreeMap<(String, String), GraphEdge> =
+            std::collections::BTreeMap::new();
+        self.backend.visit_edges(&mut |e| {
+            if e.edge_type == EdgeType::Binds {
+                existing.insert((e.source_id.clone(), e.target_id.clone()), e.clone());
+            }
+        })?;
         let mut to_remove: Vec<GraphEdge> = existing
             .iter()
             .filter(|(key, _)| !desired.contains(*key))

@@ -103,20 +103,6 @@ impl Drop for AtomicWriter {
     }
 }
 
-/// Async counterpart to `write_file_atomic` for callers running
-/// inside a Tokio runtime. Currently consumed by
-/// `server::graph::save_to_disk`.
-pub async fn tokio_write_file_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-    }
-    let tmp = tmp_sibling(path);
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,33 +202,5 @@ mod tests {
         w.write_all(b"new").unwrap();
         w.commit().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
-    }
-
-    #[tokio::test]
-    async fn tokio_write_file_atomic_writes_and_renames() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("graph.bin");
-        tokio_write_file_atomic(&path, b"\x01\x02\x03")
-            .await
-            .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"\x01\x02\x03");
-        let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("graph.bin.tmp"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "tmp siblings left behind: {leftovers:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn tokio_write_file_atomic_creates_parent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("a/b/c/state.bin");
-        tokio_write_file_atomic(&path, b"x").await.unwrap();
-        assert!(path.exists());
     }
 }

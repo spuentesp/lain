@@ -106,6 +106,7 @@ impl GraphState {
 /// The codec is bincode 2.x with the legacy config (matches the
 /// decoder). Returns `EncodeError` on shape/size failures; callers
 /// map that into their own `LainError` variant.
+#[cfg(test)]
 pub(super) fn encode_state(state: &GraphState) -> Result<Vec<u8>, bincode::error::EncodeError> {
     let payload = bincode::serde::encode_to_vec(state, bincode::config::legacy())?;
     let mut out = Vec::with_capacity(SNAPSHOT_MAGIC.len() + payload.len());
