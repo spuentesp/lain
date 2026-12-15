@@ -18,6 +18,21 @@ All notable changes to LAIN are documented here. Versions follow
   against QNX 8.0 in QEMU (`tests/fixtures/qnx/qemu`). See
   `docs/protocol-coverage.md` for the limits.
 
+### Changed
+
+- **Indexing uses less memory.** The peak is 28% lower on Saleor (1,086 to
+  786 MB) and 24% lower on NuttX (2,274 to 1,733 MB), with the same nodes and
+  edges. Scan results no longer pile up ahead of the graph writer, the
+  sensors share one buffer per source file (64 MB of text at most) instead of
+  each copying it, and moving a repository into the combined graph no longer
+  holds extra copies of its nodes and edges.
+
+### Fixed
+
+- **A C struct that contains itself could use all memory.** Only broken C has
+  one, but the QNX sensor kept expanding it until memory ran out. It is now left
+  as it is, and the expansion of nested structs has a limit.
+
 ## [0.16.3] - 2026-11-27
 
 ### Fixed

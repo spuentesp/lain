@@ -80,6 +80,7 @@ use crate::server::sensors::ScanReport;
 use crate::server::sensors::SensorEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 type TopicIdioms = (
     Vec<util::CompiledIdiom>,
@@ -236,7 +237,7 @@ pub fn scan_workspace_event_with_report(
     let mut stage = SiteStageTimes::default();
     // Go package scope is read from every `.go` file before the site walk, so a
     // reference to another package's value resolves regardless of walk order.
-    let go_files: Vec<(std::path::PathBuf, String)> = util::scan_files(root, |p| {
+    let go_files: Vec<(std::path::PathBuf, Arc<str>)> = util::scan_files(root, |p| {
         (p.extension().and_then(|e| e.to_str()) == Some("go")).then_some(())
     })
     .map(|(p, c, _)| (p, c))
@@ -250,6 +251,7 @@ pub fn scan_workspace_event_with_report(
     stage.wrappers = wrappers_started.elapsed();
     let wrapper_gate = util::IdiomGate::for_literals(wrappers.keys().map(String::as_str));
 
+    let mut header_structs = HeaderStructs::new();
     for (path, content, ext) in crate::server::sensors::util::scan_files(root, file_extension) {
         let ext = ext.as_str();
         let Some(lang) = ext_to_lang(ext) else {
@@ -318,6 +320,7 @@ pub fn scan_workspace_event_with_report(
                 &content,
                 &path_str,
                 &headers,
+                &mut header_structs,
                 namespace,
                 &mut nodes,
                 &mut qnx_servers,
@@ -751,7 +754,7 @@ fn quoted_headers(
     path: &str,
     root: &Path,
     known: &BTreeSet<String>,
-) -> Vec<(String, String)> {
+) -> Vec<(String, Arc<str>)> {
     let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
     qnx_c::quoted_includes(content)
         .filter_map(|include| {
@@ -783,15 +786,26 @@ fn without_dot_segments(path: &str) -> String {
 
 /// The header that declares each struct. This lets the join tell a client's
 /// own copy from the provider's definition.
-fn header_payload_types(headers: &[(String, String)]) -> BTreeMap<String, String> {
+fn header_payload_types(
+    headers: &[(String, Arc<str>)],
+    parsed: &mut HeaderStructs,
+) -> BTreeMap<String, String> {
     let mut types = BTreeMap::new();
     for (path, text) in headers {
-        for schema in parse_c_structs(text) {
-            types.entry(schema.name).or_insert_with(|| path.clone());
+        let names = parsed.entry(path.clone()).or_insert_with(|| {
+            let structs = parse_c_structs(text);
+            structs.into_iter().map(|schema| schema.name).collect()
+        });
+        for name in names {
+            types.entry(name.clone()).or_insert_with(|| path.clone());
         }
     }
     types
 }
+
+/// The structs each header declares, by the header's graph path. Many files
+/// include the same header, which is parsed once.
+type HeaderStructs = BTreeMap<String, Vec<String>>;
 
 /// The directory a file sits in, relative to the workspace root. Go packages
 /// are directories, so this is the package scope.
@@ -816,7 +830,7 @@ struct GoScope {
 /// two directories is not qualified at all, so the reference stays unresolved.
 fn go_constant_scopes(
     root: &Path,
-    files: &[(std::path::PathBuf, String)],
+    files: &[(std::path::PathBuf, Arc<str>)],
     env: &ScalarBindingIndex,
 ) -> BTreeMap<String, GoScope> {
     let mut own: BTreeMap<String, GoScope> = BTreeMap::new();
@@ -870,7 +884,7 @@ fn go_constant_scopes(
 fn go_package_values(
     content: &str,
     dir: &str,
-    files: &[(std::path::PathBuf, String)],
+    files: &[(std::path::PathBuf, Arc<str>)],
     root: &Path,
     env: &ScalarBindingIndex,
 ) -> (BTreeMap<String, String>, BTreeMap<String, UnresolvedReason>) {
@@ -912,7 +926,7 @@ fn go_package_values(
 fn go_function_value(
     name: &str,
     dir: &str,
-    files: &[(std::path::PathBuf, String)],
+    files: &[(std::path::PathBuf, Arc<str>)],
     root: &Path,
     env: &ScalarBindingIndex,
 ) -> Option<Result<String, UnresolvedReason>> {
@@ -1061,11 +1075,11 @@ fn detect_sites(
     let lang = ext_to_lang(ext);
     // A C call often spans lines, so its patterns read to the end of the call.
     let is_c = lang == Some(Lang::C);
-    let c_source = is_c.then(|| qnx_c::without_comments(content));
-    let content = c_source.as_deref().unwrap_or(content);
+    let c_file = is_c.then(|| qnx_c::CFile::new(content));
+    let content = c_file.as_ref().map_or(content, |file| file.text());
     let lines: Vec<&str> = content.lines().collect();
     // File-scope path variables that the code can set to another path.
-    let replaced = is_c.then(|| qnx_c::assigned_at_file_scope(content));
+    let replaced = c_file.as_ref().map(|file| file.assigned_at_file_scope());
     let is_replaced = |m: &util::IdiomMatch| {
         m.identifier
             .as_ref()
@@ -1098,7 +1112,10 @@ fn detect_sites(
             if is_qnx && !is_whole_argument(&m, line) {
                 resolved = None;
             } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
-                if let Some((path, can_change)) = qnx_c::local_string(content, name, line_num) {
+                if let Some((path, can_change)) = c_file
+                    .as_ref()
+                    .and_then(|file| file.local_string(name, line_num))
+                {
                     resolved = Some(path);
                     default_path = can_change;
                 }
@@ -1152,7 +1169,9 @@ fn detect_sites(
             if is_qnx && (!is_whole_argument(&m, line) || is_replaced(&m)) {
                 resolved = None;
             } else if let (None, true, Some(name)) = (&resolved, is_qnx, m.identifier.as_deref()) {
-                resolved = qnx_c::local_string(content, name, line_num)
+                resolved = c_file
+                    .as_ref()
+                    .and_then(|file| file.local_string(name, line_num))
                     .and_then(|(path, can_change)| (!can_change).then_some(path));
             }
             if m.framework_id == "qnx-open-dev"
@@ -1211,8 +1230,8 @@ fn detect_sites(
             });
         }
     }
-    if is_c {
-        let sent_on = append_qnx_send_sites(content, &consumers, &mut out);
+    if let Some(file) = &c_file {
+        let sent_on = append_qnx_send_sites(file, &consumers, &mut out);
         out.retain(|site| {
             site.qnx != Some(QnxSite::Connect)
                 || !maybe_files.contains(&site.line)
@@ -1227,7 +1246,7 @@ fn detect_sites(
 /// `qnx_c` ties it to; any other send has an unknown path. Returns the lines of
 /// the connections that messages are sent on.
 fn append_qnx_send_sites(
-    content: &str,
+    file: &qnx_c::CFile<'_>,
     consumers: &[util::CompiledIdiom],
     sites: &mut Vec<DetectedSite>,
 ) -> BTreeSet<u32> {
@@ -1252,7 +1271,7 @@ fn append_qnx_send_sites(
             .iter()
             .any(|m| m.framework_id == QNX_SEND_IDIOM)
     };
-    for call in qnx_c::send_calls(content, &is_send, &|line| paths.contains_key(&line)) {
+    for call in file.send_calls(&is_send, &|line| paths.contains_key(&line)) {
         sent_on.extend(call.connect_lines.iter().copied());
         let mut connected = call.connect_lines.iter().map(|line| &paths[line]);
         let path = connected.next().cloned().flatten();
@@ -1836,13 +1855,14 @@ fn annotate_qnx(
     sites: &[DetectedSite],
     content: &str,
     path_str: &str,
-    headers: &[(String, String)],
+    headers: &[(String, Arc<str>)],
+    parsed: &mut HeaderStructs,
     namespace: &RepoNamespace,
     nodes: &mut [GraphNode],
     servers: &mut BTreeMap<String, QnxServerFact>,
 ) {
     let includes = qnx_c::includes(content);
-    let headers = header_payload_types(headers);
+    let headers = header_payload_types(headers, parsed);
     for site in sites {
         let Some(topic) = &site.topic else { continue };
         match &site.qnx {

@@ -7,6 +7,7 @@
 //! calls set. A buffer passed on as `void *` is followed one call back, within
 //! the file. Anything else is unknown.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -29,22 +30,195 @@ pub fn parse(content: &str) -> Option<Tree> {
     parser.parse(content, None)
 }
 
-/// `content` with comments blanked out. Line numbers and columns are kept.
-pub fn without_comments(content: &str) -> String {
-    let Some(tree) = parse(content) else {
-        return content.to_owned();
-    };
-    let mut bytes = content.as_bytes().to_vec();
-    visit(tree.root_node(), &mut |node| {
-        if node.kind() == "comment" {
-            for byte in &mut bytes[node.byte_range()] {
-                if *byte != b'\n' {
-                    *byte = b' ';
+/// A C file, parsed once for every question asked about it.
+pub struct CFile<'a> {
+    text: Cow<'a, str>,
+    tree: Option<Tree>,
+}
+
+impl<'a> CFile<'a> {
+    /// `content` with comments blanked out. Line numbers and columns are kept.
+    pub fn new(content: &'a str) -> Self {
+        let mut comments = Vec::new();
+        let tree = parse(content);
+        if let Some(tree) = &tree {
+            visit(tree.root_node(), &mut |node| {
+                if node.kind() == "comment" {
+                    comments.push(node.byte_range());
                 }
+            });
+        }
+        if comments.is_empty() {
+            let text = Cow::Borrowed(content);
+            return Self { text, tree };
+        }
+        drop(tree);
+        let mut bytes = content.as_bytes().to_vec();
+        for byte in comments.into_iter().flat_map(|range| range) {
+            if bytes[byte] != b'\n' {
+                bytes[byte] = b' ';
             }
         }
-    });
-    String::from_utf8(bytes).unwrap_or_else(|_| content.to_owned())
+        let text = String::from_utf8(bytes).map_or(Cow::Borrowed(content), Cow::Owned);
+        let tree = parse(&text);
+        Self { text, tree }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Every call `is_send` accepts by name. `is_connect` says whether the call
+    /// that starts on a line opens a connection.
+    pub fn send_calls(
+        &self,
+        is_send: &dyn Fn(&str) -> bool,
+        is_connect: &dyn Fn(u32) -> bool,
+    ) -> Vec<SendCall> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let source = self.text.as_bytes();
+        let mut functions = Vec::new();
+        visit(tree.root_node(), &mut |node| {
+            if node.kind() == "function_definition" {
+                functions.push(node);
+            }
+        });
+        let shared = file_scope_handles(tree.root_node(), &functions, source, is_connect);
+        let mut out = Vec::new();
+        let mut senders: Vec<Sender> = Vec::new();
+        for function in &functions {
+            let file = File {
+                source,
+                is_connect,
+                shared: &shared,
+            };
+            function_sends(*function, &file, &mut |name, call| {
+                if !is_send(name) {
+                    return;
+                }
+                let buffer = has_plain_buffer(name)
+                    .then(|| call.arguments.get(1))
+                    .flatten();
+                out.push(SendCall {
+                    line: call.line,
+                    connect_lines: call.handle_of(0),
+                    payload_type: buffer.and_then(|buffer| call.type_of(*buffer)),
+                });
+                let passed_on = buffer.and_then(|buffer| call.untyped_parameter(*buffer));
+                if let (Some(index), Some(name)) = (passed_on, function_name(*function, source)) {
+                    senders.push(Sender {
+                        name,
+                        index,
+                        connect_lines: call.handle_of(0),
+                    });
+                }
+            });
+        }
+        senders.retain(|sender| !sender.connect_lines.is_empty());
+        for function in functions.iter().filter(|_| !senders.is_empty()) {
+            let file = File {
+                source,
+                is_connect,
+                shared: &shared,
+            };
+            function_sends(*function, &file, &mut |name, call| {
+                let Some(sender) = senders.iter().find(|sender| sender.name == name) else {
+                    return;
+                };
+                let payload_type = call
+                    .arguments
+                    .get(sender.index)
+                    .and_then(|buffer| call.type_of(*buffer));
+                if payload_type.is_some() {
+                    out.push(SendCall {
+                        line: call.line,
+                        connect_lines: sender.connect_lines.clone(),
+                        payload_type,
+                    });
+                }
+            });
+        }
+        out
+    }
+
+    /// The names that a function sets, or takes the address of, without declaring
+    /// them.
+    pub fn assigned_at_file_scope(&self) -> BTreeSet<String> {
+        let mut assigned = BTreeSet::new();
+        let Some(tree) = &self.tree else {
+            return assigned;
+        };
+        let source = self.text.as_bytes();
+        visit(tree.root_node(), &mut |node| {
+            if node.kind() != "function_definition" {
+                return;
+            }
+            let locals = local_names(node, source);
+            visit(node, &mut |node| {
+                let target = match node.kind() {
+                    "assignment_expression" => node.child_by_field_name("left"),
+                    "pointer_expression" if text(node, source).starts_with('&') => {
+                        node.child_by_field_name("argument")
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target.filter(|target| target.kind() == "identifier") {
+                    let name = text(target, source);
+                    if !locals.contains(name) {
+                        assigned.insert(name.to_owned());
+                    }
+                }
+            });
+        });
+        assigned
+    }
+
+    /// The string that the variable `name` starts with in the function around
+    /// `line`, and whether that function can set it to something else.
+    pub fn local_string(&self, name: &str, line: u32) -> Option<(String, bool)> {
+        let tree = self.tree.as_ref()?;
+        let source = self.text.as_bytes();
+        let mut function = None;
+        visit(tree.root_node(), &mut |node| {
+            let last = node.end_position().row as u32 + 1;
+            if node.kind() == "function_definition" && (line_of(node)..=last).contains(&line) {
+                function = Some(node);
+            }
+        });
+        let mut values = Vec::new();
+        let mut declarations = 0;
+        let mut can_change = false;
+        visit(function?, &mut |node| {
+            let is_name = |node: Option<Node<'_>>| {
+                node.is_some_and(|n| n.kind() == "identifier" && text(n, source) == name)
+            };
+            match node.kind() {
+                "declaration" | "parameter_declaration" => {
+                    let mut cursor = node.walk();
+                    for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                        if declared_name(declarator, source).as_deref() == Some(name) {
+                            declarations += 1;
+                            let value = declarator.child_by_field_name("value");
+                            values.extend(value.and_then(|value| plain_string(value, source)));
+                        }
+                    }
+                }
+                "assignment_expression" => {
+                    can_change |= is_name(node.child_by_field_name("left"));
+                }
+                "pointer_expression" if text(node, source).starts_with('&') => {
+                    can_change |= is_name(node.child_by_field_name("argument"));
+                }
+                _ => {}
+            }
+        });
+        match (declarations, values.pop()) {
+            (1, Some(value)) => Some((value, can_change)),
+            _ => None,
+        }
+    }
 }
 
 /// The source from the start of line `index` to the end of the calls opened on
@@ -134,81 +308,6 @@ pub fn names_header(include: &str, path: &str) -> bool {
         && path
             .strip_suffix(include)
             .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-}
-
-/// Every call `is_send` accepts by name. `is_connect` says whether the call
-/// that starts on a line opens a connection.
-pub fn send_calls(
-    content: &str,
-    is_send: &dyn Fn(&str) -> bool,
-    is_connect: &dyn Fn(u32) -> bool,
-) -> Vec<SendCall> {
-    let Some(tree) = parse(content) else {
-        return Vec::new();
-    };
-    let source = content.as_bytes();
-    let mut functions = Vec::new();
-    visit(tree.root_node(), &mut |node| {
-        if node.kind() == "function_definition" {
-            functions.push(node);
-        }
-    });
-    let shared = file_scope_handles(tree.root_node(), &functions, source, is_connect);
-    let mut out = Vec::new();
-    let mut senders: Vec<Sender> = Vec::new();
-    for function in &functions {
-        let file = File {
-            source,
-            is_connect,
-            shared: &shared,
-        };
-        function_sends(*function, &file, &mut |name, call| {
-            if !is_send(name) {
-                return;
-            }
-            let buffer = has_plain_buffer(name)
-                .then(|| call.arguments.get(1))
-                .flatten();
-            out.push(SendCall {
-                line: call.line,
-                connect_lines: call.handle_of(0),
-                payload_type: buffer.and_then(|buffer| call.type_of(*buffer)),
-            });
-            let passed_on = buffer.and_then(|buffer| call.untyped_parameter(*buffer));
-            if let (Some(index), Some(name)) = (passed_on, function_name(*function, source)) {
-                senders.push(Sender {
-                    name,
-                    index,
-                    connect_lines: call.handle_of(0),
-                });
-            }
-        });
-    }
-    senders.retain(|sender| !sender.connect_lines.is_empty());
-    for function in functions.iter().filter(|_| !senders.is_empty()) {
-        let file = File {
-            source,
-            is_connect,
-            shared: &shared,
-        };
-        function_sends(*function, &file, &mut |name, call| {
-            let Some(sender) = senders.iter().find(|sender| sender.name == name) else {
-                return;
-            };
-            let payload_type = call
-                .arguments
-                .get(sender.index)
-                .and_then(|buffer| call.type_of(*buffer));
-            if payload_type.is_some() {
-                out.push(SendCall {
-                    line: call.line,
-                    connect_lines: sender.connect_lines.clone(),
-                    payload_type,
-                });
-            }
-        });
-    }
-    out
 }
 
 /// A function that sends a `void *` parameter: its callers know the type.
@@ -424,38 +523,6 @@ fn file_scope_handles(
     handles
 }
 
-/// The names that a function sets, or takes the address of, without declaring
-/// them.
-pub fn assigned_at_file_scope(content: &str) -> BTreeSet<String> {
-    let mut assigned = BTreeSet::new();
-    let Some(tree) = parse(content) else {
-        return assigned;
-    };
-    let source = content.as_bytes();
-    visit(tree.root_node(), &mut |node| {
-        if node.kind() != "function_definition" {
-            return;
-        }
-        let locals = local_names(node, source);
-        visit(node, &mut |node| {
-            let target = match node.kind() {
-                "assignment_expression" => node.child_by_field_name("left"),
-                "pointer_expression" if text(node, source).starts_with('&') => {
-                    node.child_by_field_name("argument")
-                }
-                _ => None,
-            };
-            if let Some(target) = target.filter(|target| target.kind() == "identifier") {
-                let name = text(target, source);
-                if !locals.contains(name) {
-                    assigned.insert(name.to_owned());
-                }
-            }
-        });
-    });
-    assigned
-}
-
 fn is_constant(value: Node<'_>) -> bool {
     match value.kind() {
         "number_literal" | "null" => true,
@@ -463,51 +530,6 @@ fn is_constant(value: Node<'_>) -> bool {
             .child_by_field_name("argument")
             .is_some_and(is_constant),
         _ => false,
-    }
-}
-
-/// The string that the variable `name` starts with in the function around
-/// `line`, and whether that function can set it to something else.
-pub fn local_string(content: &str, name: &str, line: u32) -> Option<(String, bool)> {
-    let tree = parse(content)?;
-    let source = content.as_bytes();
-    let mut function = None;
-    visit(tree.root_node(), &mut |node| {
-        let last = node.end_position().row as u32 + 1;
-        if node.kind() == "function_definition" && (line_of(node)..=last).contains(&line) {
-            function = Some(node);
-        }
-    });
-    let mut values = Vec::new();
-    let mut declarations = 0;
-    let mut can_change = false;
-    visit(function?, &mut |node| {
-        let is_name = |node: Option<Node<'_>>| {
-            node.is_some_and(|n| n.kind() == "identifier" && text(n, source) == name)
-        };
-        match node.kind() {
-            "declaration" | "parameter_declaration" => {
-                let mut cursor = node.walk();
-                for declarator in node.children_by_field_name("declarator", &mut cursor) {
-                    if declared_name(declarator, source).as_deref() == Some(name) {
-                        declarations += 1;
-                        let value = declarator.child_by_field_name("value");
-                        values.extend(value.and_then(|value| plain_string(value, source)));
-                    }
-                }
-            }
-            "assignment_expression" => {
-                can_change |= is_name(node.child_by_field_name("left"));
-            }
-            "pointer_expression" if text(node, source).starts_with('&') => {
-                can_change |= is_name(node.child_by_field_name("argument"));
-            }
-            _ => {}
-        }
-    });
-    match (declarations, values.pop()) {
-        (1, Some(value)) => Some((value, can_change)),
-        _ => None,
     }
 }
 
@@ -704,11 +726,9 @@ pub fn visit<'t>(root: Node<'t>, f: &mut dyn FnMut(Node<'t>)) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         f(node);
-        for index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(index as _) {
-                stack.push(child);
-            }
-        }
+        let first = stack.len();
+        stack.extend(node.children(&mut node.walk()));
+        stack[first..].reverse();
     }
 }
 
@@ -722,7 +742,7 @@ mod tests {
             .filter(|(_, line)| line.contains("name_open("))
             .map(|(number, _)| number)
             .collect();
-        send_calls(body, &|name| name.starts_with("MsgSend"), &|line| {
+        CFile::new(body).send_calls(&|name| name.starts_with("MsgSend"), &|line| {
             connects.contains(&line)
         })
     }
@@ -816,11 +836,8 @@ mod tests {
     #[test]
     fn a_local_string_says_whether_it_can_change() {
         let read = |body: &str| {
-            local_string(
-                &format!("void f(char *o) {{\n{body}\n use(p);\n}}\n"),
-                "p",
-                3,
-            )
+            let source = format!("void f(char *o) {{\n{body}\n use(p);\n}}\n");
+            CFile::new(&source).local_string("p", 3)
         };
         assert_eq!(
             read("const char *p = \"/dev/a\";"),
@@ -855,7 +872,8 @@ mod tests {
     #[test]
     fn comments_are_blanked_without_moving_anything() {
         let source = "a(); /* name_open(\"x\")\n b */ c(\"/* kept */\"); // d\n";
-        let blank = without_comments(source);
+        let file = CFile::new(source);
+        let blank = file.text();
         assert_eq!(blank.len(), source.len());
         assert!(!blank.contains("name_open") && !blank.contains(" b "));
         assert_eq!(blank.lines().nth(1).unwrap().trim(), "c(\"/* kept */\");");

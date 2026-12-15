@@ -60,7 +60,7 @@ pub fn parse_c_structs(content: &str) -> Vec<ParsedPayloadSchema> {
         .iter()
         .map(|item| {
             let mut fields = Vec::new();
-            let conditional = item.flatten(&structs, "", 0, &mut fields);
+            let conditional = item.flatten(&structs, "", &mut Vec::new(), &mut fields);
             ParsedPayloadSchema {
                 name: item.names[0].clone(),
                 topic: None,
@@ -214,6 +214,10 @@ struct CField {
     line: u32,
 }
 
+/// How many members one struct may expand to. Beyond it, an embedded struct
+/// stays one field with its type name.
+const MAX_EXPANSION: usize = 10_000;
+
 impl CStruct {
     fn read(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Self> {
         use crate::server::sensors::qnx_c::{declared_name, text};
@@ -316,20 +320,33 @@ impl CStruct {
         }
     }
 
-    /// Append the fields with nested named structs expanded. Returns whether
-    /// any part of the layout depends on the preprocessor.
-    fn flatten(&self, all: &[Self], prefix: &str, depth: u8, out: &mut Vec<CField>) -> bool {
+    /// Append the fields with nested named structs expanded. `open` holds the
+    /// structs being expanded, outermost first: one of them met again stays a
+    /// field. Returns whether any part of the layout depends on the
+    /// preprocessor.
+    fn flatten<'a>(
+        &'a self,
+        all: &'a [Self],
+        prefix: &str,
+        open: &mut Vec<&'a Self>,
+        out: &mut Vec<CField>,
+    ) -> bool {
+        const MAX_DEPTH: usize = 8;
+
         let mut conditional = self.conditional;
+        open.push(self);
         for field in &self.fields {
             let (base, shape) = split_shape(&field.c_type);
             let nested = all
                 .iter()
                 .find(|s| s.names.iter().any(|name| name == base))
-                .filter(|_| depth < 8 && !shape.contains('*'));
+                .filter(|s| !s.fields.is_empty() && !shape.contains('*'))
+                .filter(|s| !open.iter().any(|o| std::ptr::eq(*o, *s)))
+                .filter(|_| open.len() <= MAX_DEPTH && out.len() < MAX_EXPANSION);
             match nested {
                 Some(nested) => {
                     let prefix = format!("{prefix}{}{shape}.", field.path);
-                    conditional |= nested.flatten(all, &prefix, depth + 1, out);
+                    conditional |= nested.flatten(all, &prefix, open, out);
                 }
                 None => out.push(CField {
                     path: format!("{prefix}{}", field.path),
@@ -337,6 +354,7 @@ impl CStruct {
                 }),
             }
         }
+        open.pop();
         conditional
     }
 }
@@ -1481,5 +1499,35 @@ mod tests {
                 "next: hdr_t*"
             ]
         );
+    }
+
+    /// Only broken code has a struct inside itself. Expanding it would multiply
+    /// its fields at every level until memory runs out.
+    #[test]
+    fn a_struct_that_contains_itself_is_not_expanded_again() {
+        assert_eq!(
+            c_structs("struct a { int x; struct a p; struct a q; };"),
+            ["a: x int, p a, q a"]
+        );
+        assert_eq!(
+            c_structs("struct a { struct b l; struct b r; };\nstruct b { struct a up; };"),
+            ["a: l.up a, r.up a", "b: up.l b, up.r b"]
+        );
+    }
+
+    #[test]
+    fn the_expansion_of_nested_structs_has_a_limit() {
+        let mut header = String::from("struct s0 { int a; int b; int c; int d; };\n");
+        for level in 1..8 {
+            let inner = level - 1;
+            header.push_str(&format!(
+                "struct s{level} {{ struct s{inner} a, b, c, d; }};\n"
+            ));
+        }
+        let largest = parse_c_structs(&header)
+            .iter()
+            .map(|parsed| parsed.fields.len())
+            .max();
+        assert!(largest < Some(MAX_EXPANSION + 100), "{largest:?}");
     }
 }

@@ -439,7 +439,7 @@ fn send(c: Cached) { c.draft(); }
 #[test]
 fn automatic_wrappers_follow_fields_accessors_and_aliases_across_files() {
     use lain::server::sensors::grpc_consumer_sensor::follow_rust_grpc_wrappers;
-    let sources = vec![
+    let sources: Vec<(String, String)> = vec![
         (
             "src/grpc_client.rs".into(),
             r#"

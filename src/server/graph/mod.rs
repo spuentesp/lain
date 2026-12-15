@@ -618,7 +618,7 @@ fn same_edge_identity(existing: &GraphEdge, incoming: &GraphEdge) -> bool {
 
 /// Whether `site` is part of this edge type's identity: the per-SITE
 /// `Produces` / `Consumes` legs only. Single switch behind both
-/// [`same_edge_identity`] and [`edge_identity_key`] so the pair-scoped
+/// [`same_edge_identity`] and [`edge_identity`] so the pair-scoped
 /// / per-site split cannot drift between the WAL dedup path and the
 /// federation reconcile.
 fn site_is_identity(edge_type: &EdgeType) -> bool {
@@ -636,25 +636,19 @@ fn site_is_identity(edge_type: &EdgeType) -> bool {
 /// site-variant (same `(source, target)`, new `SourceSite`) alive
 /// beside the new leg — the phantom duplicate only a full reindex
 /// healed.
-pub(crate) fn edge_identity_key(
+pub(crate) fn edge_identity(
     edge: &GraphEdge,
 ) -> (
-    EdgeType,
-    String,
-    String,
-    Option<crate::federation::contracts::model::SourceSite>,
+    &EdgeType,
+    &str,
+    &str,
+    Option<&crate::federation::contracts::model::SourceSite>,
 ) {
-    let site = if site_is_identity(&edge.edge_type) {
-        edge.site.clone()
-    } else {
-        None
-    };
-    (
-        edge.edge_type.clone(),
-        edge.source_id.clone(),
-        edge.target_id.clone(),
-        site,
-    )
+    let site = edge
+        .site
+        .as_ref()
+        .filter(|_| site_is_identity(&edge.edge_type));
+    (&edge.edge_type, &edge.source_id, &edge.target_id, site)
 }
 
 impl GraphDatabase {
@@ -830,8 +824,11 @@ impl GraphDatabase {
     /// lock**, so the log's order is exactly the order mutations take effect
     /// and a checkpoint (which rotates under the same lock) cannot slip
     /// between an op being logged and being applied.
-    fn log_ops(&self, ops: &[wal::GraphOp]) -> Result<(), LainError> {
-        if ops.is_empty() || !self.wal_enabled() {
+    fn log_ops<Op: serde::Serialize>(
+        &self,
+        ops: impl IntoIterator<Item = Op>,
+    ) -> Result<(), LainError> {
+        if !self.wal_enabled() {
             return Ok(());
         }
         self.wal_writer
@@ -841,7 +838,7 @@ impl GraphDatabase {
     }
 
     fn log_op(&self, op: wal::GraphOp) -> Result<(), LainError> {
-        self.log_ops(std::slice::from_ref(&op))
+        self.log_ops([op])
     }
 
     pub fn upsert_node(&self, node: GraphNode) -> Result<(), LainError> {
@@ -868,16 +865,10 @@ impl GraphDatabase {
 
     pub fn insert_nodes_batch(&self, new_nodes: &[GraphNode]) -> Result<(), LainError> {
         self.check_writable()?;
-        // Phase 1: Collect indices and path entries under graph lock
         let mut graph = self.graph.write();
-        let wal_ops: Vec<wal::GraphOp> = new_nodes
-            .iter()
-            .map(|n| wal::GraphOp::UpsertNode(n.clone()))
-            .collect();
-        self.log_ops(&wal_ops)?;
+        self.log_ops(new_nodes.iter().map(wal::UpsertRef::UpsertNode))?;
 
-        // Collect work: also update the indexes inline (still holding
-        // the graph write lock). The previous code released the graph
+        // Update the indexes inline (still holding the graph write lock). The previous code released the graph
         // lock before inserting into `self.index_map`, which left a
         // window where a concurrent `insert_edges_batch` (looking up
         // the endpoint via `index_map.get(...)`) would find no entry
@@ -887,43 +878,26 @@ impl GraphDatabase {
         // at graph.rs:401-409 describes (kept serialized with the
         // graph write). The DashMap is sharded internally; a single
         // writer thread doesn't contend on its shards.
-        let dash_work: Vec<(String, String, NodeIndex)> = new_nodes
-            .iter()
-            .filter_map(|node| {
-                if let Some(idx) = self.index_map.get(&node.id).map(|r| *r.value()) {
-                    // Update existing
-                    let existing_hydrated = graph[idx].is_hydrated;
-                    if node.is_hydrated || !existing_hydrated {
-                        graph[idx] = node.clone();
-                    }
-                    None
-                } else {
-                    let path = node.path.clone();
-                    let name = node.name.clone();
-                    let idx = graph.add_node(node.clone());
-                    // Pre-fix this was deferred to Phase 2 (after
-                    // `drop(graph)`), creating the race window. Move
-                    // it into Phase 1 — still under the same write
-                    // lock as the petgraph insert.
-                    self.index_map.insert(node.id.clone(), idx);
-                    self.path_index.entry(path.clone()).or_default().push(idx);
-                    self.name_index.entry(name).or_default().push(idx);
-                    Some((node.id.clone(), path, idx))
+        for node in new_nodes {
+            if let Some(idx) = self.index_map.get(&node.id).map(|r| *r.value()) {
+                // Update existing
+                let existing_hydrated = graph[idx].is_hydrated;
+                if node.is_hydrated || !existing_hydrated {
+                    graph[idx] = node.clone();
                 }
-            })
-            .collect();
-
-        // Drop the graph lock now that the indexes are in sync with
-        // the petgraph inserts.
-        drop(graph);
-
-        // Phase 2 (no-op): the previous parallel DashMap update moved
-        // into Phase 1 to keep index updates atomic with the graph
-        // write. `dash_work` is still returned for any future caller
-        // that wants to do post-insert bookkeeping on the assigned
-        // indices, but the inserts themselves are already done.
-        let _ = dash_work;
-
+            } else {
+                let idx = graph.add_node(node.clone());
+                self.index_map.insert(node.id.clone(), idx);
+                self.path_index
+                    .entry(node.path.clone())
+                    .or_default()
+                    .push(idx);
+                self.name_index
+                    .entry(node.name.clone())
+                    .or_default()
+                    .push(idx);
+            }
+        }
         Ok(())
     }
 
@@ -1596,15 +1570,15 @@ impl GraphDatabase {
         // Log only the edges this call will actually add (both endpoints
         // local). Logging every edge, including the ones dropped below, made
         // replay hit "node not found" and fail the whole load.
-        let wal_ops: Vec<wal::GraphOp> = new_edges
-            .iter()
-            .filter(|e| {
-                self.index_map.get(&e.source_id).is_some()
-                    && self.index_map.get(&e.target_id).is_some()
-            })
-            .map(|e| wal::GraphOp::UpsertEdge(e.clone()))
-            .collect();
-        self.log_ops(&wal_ops)?;
+        self.log_ops(
+            new_edges
+                .iter()
+                .filter(|e| {
+                    self.index_map.get(&e.source_id).is_some()
+                        && self.index_map.get(&e.target_id).is_some()
+                })
+                .map(wal::UpsertRef::UpsertEdge),
+        )?;
         let mut external = self.pending_external_edges.lock();
 
         let mut dropped = 0usize;
@@ -1726,15 +1700,10 @@ impl GraphDatabase {
             resolved.push((source_idx, target_idx, edge));
         }
 
-        let mut to_insert: Vec<(NodeIndex, NodeIndex, GraphEdge)> = Vec::new();
-        let mut batch_seen: HashSet<(
-            EdgeType,
-            String,
-            String,
-            Option<crate::federation::contracts::model::SourceSite>,
-        )> = HashSet::with_capacity(resolved.len());
+        let mut to_insert: Vec<(NodeIndex, NodeIndex, &GraphEdge)> = Vec::new();
+        let mut batch_seen = HashSet::with_capacity(resolved.len());
         for (s, t, edge) in resolved {
-            let key = edge_identity_key(edge);
+            let key = edge_identity(edge);
             if !batch_seen.insert(key) {
                 continue;
             }
@@ -1742,18 +1711,18 @@ impl GraphDatabase {
                 .edges_connecting(s, t)
                 .any(|e| same_edge_identity(e.weight(), edge));
             if !exists {
-                to_insert.push((s, t, edge.clone()));
+                to_insert.push((s, t, edge));
             }
         }
 
         if !to_insert.is_empty() {
-            let wal_ops: Vec<wal::GraphOp> = to_insert
-                .iter()
-                .map(|(_, _, e)| wal::GraphOp::UpsertEdge(e.clone()))
-                .collect();
-            self.log_ops(&wal_ops)?;
+            self.log_ops(
+                to_insert
+                    .iter()
+                    .map(|(_, _, e)| wal::UpsertRef::UpsertEdge(e)),
+            )?;
             for (s, t, edge) in to_insert {
-                graph.add_edge(s, t, edge);
+                graph.add_edge(s, t, edge.clone());
             }
         }
         Ok(())
@@ -2395,21 +2364,25 @@ impl GraphDatabase {
     /// the same anchor for a reader skimming the list.
     pub fn find_anchors(&self, limit: usize) -> Result<Vec<GraphNode>, LainError> {
         let graph = self.graph.read();
-        let mut sorted: Vec<_> = graph.node_weights().cloned().collect();
-        sorted.sort_by(anchor_order);
-        let mut by_name: std::collections::HashMap<String, GraphNode> =
+        // Only the nodes returned are copied.
+        let mut by_name: std::collections::HashMap<&str, &GraphNode> =
             std::collections::HashMap::new();
-        for n in sorted {
-            // Insert only the first (best-ranked) instance per name.
-            // `sorted` is already in `anchor_order`.
-            by_name.entry(n.name.clone()).or_insert(n);
+        for n in graph.node_weights() {
+            by_name
+                .entry(n.name.as_str())
+                .and_modify(|best| {
+                    if anchor_order(n, best).is_lt() {
+                        *best = n;
+                    }
+                })
+                .or_insert(n);
         }
         // Re-sort the deduped set: HashMap iteration order is random per
         // process, so sorting by score alone made which tied symbols
         // survived `take(limit)` differ from one run to the next.
-        let mut out: Vec<GraphNode> = by_name.into_values().collect();
-        out.sort_by(anchor_order);
-        Ok(out.into_iter().take(limit).collect())
+        let mut out: Vec<&GraphNode> = by_name.into_values().collect();
+        out.sort_by(|a, b| anchor_order(a, b));
+        Ok(out.into_iter().take(limit).cloned().collect())
     }
 
     pub fn calculate_depths(&self) -> Result<(), LainError> {
@@ -2889,24 +2862,12 @@ impl GraphDatabase {
         persist::GraphState::new(graph, index_map, last_commit, calls_published_for)
     }
 
-    /// Save graph to disk asynchronously (non-blocking)
+    /// [`Self::save_to_disk_sync`] off the async workers.
     pub async fn save_to_disk(&self) -> Result<(), LainError> {
-        self.check_writable()?;
-        // Clone state under lock (fast)
-        let (data, persistence_path) = {
-            let data = persist::encode_state(&self.build_state())
-                .map_err(|e| LainError::Database(e.to_string()))?;
-            let persistence_path = self.persistence_path.clone();
-            (data, persistence_path)
-        };
-
-        // Atomic save: write to .tmp and rename via shared helper
-        crate::cli::io::tokio_write_file_atomic(&persistence_path, &data)
+        let graph = self.clone();
+        tokio::task::spawn_blocking(move || graph.save_to_disk_sync())
             .await
-            .map_err(|e| LainError::Database(e.to_string()))?;
-        self.write_index_build_stamp()?;
-
-        Ok(())
+            .map_err(|e| LainError::Database(format!("graph save: {e}")))?
     }
 
     /// The identity of the build that wrote the persisted graph, read from the
