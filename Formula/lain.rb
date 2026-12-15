@@ -25,14 +25,14 @@ class Lain < Formula
   on_linux do
     on_intel do
       url "https://github.com/spuentesp/lain/releases/download/v0.17.0/lain-0.17.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "a0c25fced9026bcde900155129167d2a8203c477b97ed641836fa54dd70b8e22"
+      sha256 "41939b82c8b06e8422f5e4501b815517f304f51de3423a8eb805e751388ef20c"
     end
   end
 
   on_windows do
     on_intel do
       url "https://github.com/spuentesp/lain/releases/download/v0.17.0/lain-0.17.0-x86_64-pc-windows-msvc.tar.gz"
-      sha256 "3441784bbdd5e10d2db695e3863f1f67fc614678d005a165692097b46445a515"
+      sha256 "cedc99caaa48682c496d2de7fc23f940a16a7ac0c8930d1e802a9396f5e57f0c"
     end
   end
 
